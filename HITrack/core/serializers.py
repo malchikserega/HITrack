@@ -1166,7 +1166,9 @@ class RootCauseVulnerabilityPreviewSerializer(serializers.Serializer):
 
 
 class SharedRootCauseSerializer(serializers.Serializer):
-    uuid = serializers.CharField()
+    # The component version UUID. Snapshot rows have their own primary key in
+    # `uuid`, so read `component_version_uuid` when the source is a snapshot row.
+    uuid = serializers.SerializerMethodField()
     component_uuid = serializers.CharField()
     component_name = serializers.CharField()
     version = serializers.CharField()
@@ -1188,6 +1190,11 @@ class SharedRootCauseSerializer(serializers.Serializer):
     latest_seen_at = serializers.DateTimeField(allow_null=True)
     repositories_preview = RootCauseRepositoryPreviewSerializer(many=True)
     vulnerabilities_preview = RootCauseVulnerabilityPreviewSerializer(many=True)
+
+    def get_uuid(self, obj):
+        if isinstance(obj, dict):
+            return str(obj.get('component_version_uuid') or obj['uuid'])
+        return str(getattr(obj, 'component_version_uuid', None) or obj.uuid)
 
 
 class SharedRootCausePreviewSerializer(serializers.Serializer):
