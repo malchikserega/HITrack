@@ -3961,8 +3961,11 @@ _RELEASE_VERSION_RE = re.compile(
     r'^(?P<v_prefix>v)?(?P<version>\d+(?:\.\d+)+|\d+)(?P<suffix>.*)$',
     re.IGNORECASE,
 )
+# A pre-release label must be a whole token (followed by its number, a
+# separator, build metadata or the end), so container variant suffixes such as
+# "-alpine" or "-bookworm" are not mistaken for "a"/"b" (alpha/beta) labels.
 _PRERELEASE_RE = re.compile(
-    r'(?:^|[-_.])(alpha|a|beta|b|rc|pre|preview|dev|snapshot)(?:[-_.]?(\d+))?',
+    r'(?:^|[-_.])(alpha|a|beta|b|rc|pre|preview|dev|snapshot)(?:[-_.]?(\d+))?(?=$|[-_.+])',
     re.IGNORECASE,
 )
 

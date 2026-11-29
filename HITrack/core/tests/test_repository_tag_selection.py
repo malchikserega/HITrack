@@ -166,3 +166,28 @@ class HelmSemverPrereleaseSelectionTests(SimpleTestCase):
             _select_tags_for_scan(tags, semver_prereleases=True, **self.POLICY),
             ['17.2-slim'],  # strict SemVer would treat every variant as pre-release
         )
+
+
+class ContainerVariantTagSelectionTests(SimpleTestCase):
+    """Variant suffixes are not pre-release labels ('-alpine' is not 'a'/alpha)."""
+
+    POLICY = {
+        'selection_mode': 'latest_per_release_line',
+        'release_line_depth': 2,
+        'release_lines_limit': 2,
+        'include_prerelease': False,
+    }
+
+    def test_alpine_and_bookworm_variants_select_one_tag_per_release_line(self):
+        self.assertEqual(
+            _select_tags_for_scan(['17.2-alpine', '16.6-alpine', '16.5-alpine'], **self.POLICY),
+            ['17.2-alpine', '16.6-alpine'],
+        )
+        self.assertEqual(
+            _select_tags_for_scan(['3.12-slim-bookworm', '3.11-bookworm', '3.11.9-bookworm'], **self.POLICY),
+            ['3.12-slim-bookworm', '3.11.9-bookworm'],
+        )
+
+    def test_real_prerelease_labels_are_still_detected(self):
+        tags = ['2.1-rc1', '2.1-beta2-alpine', '2.0.4-alpha.3', '2.0.3', '1.9-preview1', '1.9.8']
+        self.assertEqual(_select_tags_for_scan(tags, **self.POLICY), ['2.0.3', '1.9.8'])
