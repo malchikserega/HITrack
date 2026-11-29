@@ -158,6 +158,9 @@ class Image(models.Model):
     repository_tags = models.ManyToManyField(RepositoryTag, related_name='images', blank=True)
     sbom_data = models.JSONField(null=True, blank=True)
     grype_data = models.JSONField(null=True, blank=True)
+    # Build time of the Grype vulnerability database behind ``grype_data``.
+    # Findings cannot reflect advisories published after it.
+    grype_db_built = models.DateTimeField(null=True, blank=True, db_index=True)
     vulnerability_summary = models.JSONField(null=True, blank=True)
     scan_status = models.CharField(
         max_length=32,
@@ -384,6 +387,27 @@ class Vulnerability(models.Model):
 
     def __str__(self):
         return f"{self.vulnerability_id} ({self.severity})"
+
+
+class VulnerabilityAlias(models.Model):
+    """Another identifier for the same vulnerability (e.g. the CVE behind a GHSA).
+
+    Filled from Grype's ``relatedVulnerabilities``, so a feed that names a
+    vulnerability by one ID (CISA KEV uses CVEs) still matches a finding the
+    scanner reported under another (GitHub advisories for language packages).
+    Aliases are stored upper-case.
+    """
+    vulnerability = models.ForeignKey(Vulnerability, on_delete=models.CASCADE, related_name='aliases')
+    alias = models.CharField(max_length=255, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['vulnerability', 'alias'], name='unique_vulnerability_alias'),
+        ]
+
+    def __str__(self):
+        return f"{self.vulnerability.vulnerability_id} = {self.alias}"
 
 
 class RiskAcceptance(models.Model):

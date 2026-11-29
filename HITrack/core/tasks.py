@@ -1511,6 +1511,9 @@ def _copy_scan_results_to_images(image, duplicate_images):
         if duplicate.grype_data != image.grype_data:
             duplicate.grype_data = image.grype_data
             update_fields.append('grype_data')
+        if duplicate.grype_db_built != image.grype_db_built:
+            duplicate.grype_db_built = image.grype_db_built
+            update_fields.append('grype_db_built')
         if duplicate.vulnerability_summary != image.vulnerability_summary:
             duplicate.vulnerability_summary = image.vulnerability_summary
             update_fields.append('vulnerability_summary')
@@ -1712,6 +1715,8 @@ def _merge_duplicate_image_group(images, normalized_digest):
         if primary.grype_data is None and duplicate.grype_data is not None:
             primary.grype_data = duplicate.grype_data
             update_fields.append('grype_data')
+            primary.grype_db_built = duplicate.grype_db_built
+            update_fields.append('grype_db_built')
         if primary.vulnerability_summary is None and duplicate.vulnerability_summary is not None:
             primary.vulnerability_summary = duplicate.vulnerability_summary
             update_fields.append('vulnerability_summary')
@@ -2170,6 +2175,7 @@ def generate_sbom_and_create_components(
             store_raw_artifact(image, 'sbom', image.sbom_data, scan_run=scan_run)
             # Reset stale Grype data so the follow-up vulnerability scan is always rerun.
             image.grype_data = None
+            image.grype_db_built = None
             image.vulnerability_summary = None
             image.scan_status = 'in_process'
             lineage_update_fields = _apply_image_lineage_fields(image)
@@ -2178,6 +2184,7 @@ def generate_sbom_and_create_components(
                 update_fields=[
                     'sbom_data',
                     'grype_data',
+                    'grype_db_built',
                     'vulnerability_summary',
                     'scan_status',
                     *lineage_update_fields,
@@ -3408,13 +3415,17 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict, scan_run_uui
                     if updated:
                         cvv.save(update_fields=['fixable', 'fix', 'fix_state', 'fix_status', 'fix_versions', 'updated_at'])
 
+        from .services.threat_intel_index import grype_db_built, record_vulnerability_aliases
+        record_vulnerability_aliases(matches, existing_vulns)
+
         # Set status to success only after all matches are processed
         from .utils.image_vulnerability_summary import build_grype_vulnerability_summary
         image.vulnerability_summary = build_grype_vulnerability_summary(scan_results)
         image.scan_status = 'success'
         image.grype_data = scan_results
+        image.grype_db_built = grype_db_built(scan_results)
         image.save(update_fields=[
-            'scan_status', 'grype_data', 'vulnerability_summary',
+            'scan_status', 'grype_data', 'grype_db_built', 'vulnerability_summary',
             *eol_update_fields, 'updated_at',
         ])
         if scan_run_uuid:
@@ -3833,6 +3844,96 @@ def rescan_current_images(max_images: int | None = None, include_deployed: bool 
         'policy': policy,
         'images_scheduled': scheduled,
         'scheduling_errors': errors,
+        'timestamp': timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Backfill Threat Intel Index", time_limit=4 * 3600, soft_time_limit=4 * 3600 - 300)
+def backfill_threat_intel_index(only_missing: bool = True, chunk_size: int = 20):
+    """Fill vulnerability aliases and Grype DB build times from stored Grype results.
+
+    New scans record both; this covers results stored before they existed.
+    """
+    from .models import Image
+    from .services.threat_intel_index import grype_db_built, record_vulnerability_aliases
+
+    images = Image.objects.filter(grype_data__isnull=False)
+    if only_missing:
+        images = images.filter(grype_db_built__isnull=True)
+    processed = aliases = 0
+    for image in images.only('uuid', 'grype_data', 'grype_db_built').iterator(chunk_size=chunk_size):
+        aliases += record_vulnerability_aliases((image.grype_data or {}).get('matches'))
+        built = grype_db_built(image.grype_data)
+        if built and built != image.grype_db_built:
+            Image.objects.filter(pk=image.pk).update(grype_db_built=built)
+        processed += 1
+    logger.info('Backfill Threat Intel Index: %s images, %s alias pairs offered', processed, aliases)
+    return {
+        'status': 'success',
+        'task_name': 'Backfill Threat Intel Index',
+        'images_processed': processed,
+        'alias_pairs_offered': aliases,
+        'timestamp': timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Rematch Images For Threat Intel", time_limit=3600, soft_time_limit=3300)
+def rematch_images_for_threat_intel(max_images: int | None = None, dry_run: bool = False):
+    """Re-run Grype on the current images that this week's unconfirmed intel may affect.
+
+    For each new KEV entry and supply-chain advisory HITrack has not confirmed,
+    finds current images that contain a named package and whose findings come
+    from a Grype DB built before the advisory, and re-matches them from the
+    stored SBOM (no image pull). See services.threat_intel_rematch.
+    """
+    from django.db.models import Q
+    from .services.scans import live_active_images
+    from .services.threat_intel_rematch import (
+        grype_package_names,
+        plan_threat_intel_rematch,
+        prepare_grype_db,
+    )
+    from .utils.threat_intel import current_images, get_dashboard_weekly_threat_intel
+
+    db_built = prepare_grype_db()
+    summary = get_dashboard_weekly_threat_intel(limit=None)
+    candidates = current_images().filter(Q(sbom_data__isnull=False) & ~Q(sbom_data={}))
+    candidates = candidates.exclude(uuid__in=live_active_images(candidates).values('uuid'))
+    image_ids, per_target = plan_threat_intel_rematch(
+        summary,
+        package_lookup=grype_package_names if db_built else (lambda _identifier: set()),
+        db_built=db_built,
+        images=candidates,
+    )
+    if max_images is not None:
+        image_ids = image_ids[:max(int(max_images), 0)]
+
+    scheduled = errors = 0
+    if not dry_run:
+        for image_id in image_ids:
+            try:
+                scan_image_with_grype.apply_async(args=[str(image_id)])
+                scheduled += 1
+            except Exception as exc:
+                errors += 1
+                logger.error('Could not schedule threat-intel re-match for %s: %s', image_id, exc)
+
+    affected = sorted((item for item in per_target if item['stale_images']), key=lambda item: -item['stale_images'])
+    logger.info(
+        'Rematch Images For Threat Intel: %s targets, %s with stale images, %s images %s (DB built %s)',
+        len(per_target), len(affected), len(image_ids), 'planned' if dry_run else 'scheduled', db_built,
+    )
+    return {
+        'status': 'success' if not errors else 'partial',
+        'task_name': 'Rematch Images For Threat Intel',
+        'grype_db_built': db_built.isoformat() if db_built else None,
+        'targets': len(per_target),
+        'targets_with_stale_images': len(affected),
+        'top_targets': affected[:25],
+        'images_selected': len(image_ids),
+        'images_scheduled': scheduled,
+        'scheduling_errors': errors,
+        'dry_run': dry_run,
         'timestamp': timezone.now().isoformat(),
     }
 

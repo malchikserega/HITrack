@@ -4754,7 +4754,9 @@ class StatsViewSet(viewsets.ViewSet):
             'historical': sum(
                 1 for row in rows
                 if row.get('relevant_in_hitrack') and not row.get('currently_present')
+                and row.get('match_status') != 'package_present'
             ),
+            'package_present': sum(1 for row in rows if row.get('match_status') == 'package_present'),
             'not_confirmed': sum(1 for row in rows if not row.get('relevant_in_hitrack')),
             'affected_components': len({
                 component.get('component_version_uuid')

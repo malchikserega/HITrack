@@ -315,6 +315,8 @@ CELERY_TASK_ROUTES = {
     'Monitor Mass Rescan Progress': {'queue': 'light', 'routing_key': 'light'},
     'Reconcile Stale Scan States': {'queue': 'light', 'routing_key': 'light'},
     'Rescan Current Images': {'queue': 'light', 'routing_key': 'light'},
+    'Backfill Threat Intel Index': {'queue': 'light', 'routing_key': 'light'},
+    'Rematch Images For Threat Intel': {'queue': 'light', 'routing_key': 'light'},
     'Update Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},
     'Update All Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},
     'Update Deb Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},

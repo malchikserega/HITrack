@@ -512,7 +512,7 @@ export interface WeeklyThreatIntelListItem {
   tags?: string[]
   relevant_in_hitrack?: boolean
   currently_present?: boolean
-  match_status?: 'confirmed_present' | 'historical' | 'not_confirmed' | null
+  match_status?: 'confirmed_present' | 'historical' | 'package_present' | 'not_confirmed' | null
   target_type?: 'vulnerability' | null
   target_uuid?: string | null
   external_url?: string | null
@@ -532,6 +532,7 @@ export interface WeeklyThreatIntelResponse extends PaginatedResponse<WeeklyThrea
     confirmed_present: number
     historical: number
     not_confirmed: number
+    package_present?: number
     affected_components: number
   }
   generated_at?: string | null
