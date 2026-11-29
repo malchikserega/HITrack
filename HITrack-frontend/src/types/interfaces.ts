@@ -532,7 +532,7 @@ export interface WeeklyThreatIntelResponse extends PaginatedResponse<WeeklyThrea
     confirmed_present: number
     historical: number
     not_confirmed: number
-    package_present?: number
+    package_present: number
     affected_components: number
   }
   generated_at?: string | null

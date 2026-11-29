@@ -453,6 +453,7 @@ interface KevThreatEntry {
   url?: string | null
   relevant_in_hitrack?: boolean
   currently_present?: boolean
+  match_status?: string | null
   target_uuid?: string | null
   matched_identifier?: string | null
   matched_by?: string | null
@@ -478,6 +479,7 @@ interface SupplyChainEntry {
   tags?: string[]
   relevant_in_hitrack?: boolean
   currently_present?: boolean
+  match_status?: string | null
   target_uuid?: string | null
   matched_identifier?: string | null
   matched_by?: string | null
