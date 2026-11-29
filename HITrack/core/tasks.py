@@ -3763,8 +3763,23 @@ def _current_image_ids(policy):
     return image_ids
 
 
+def _deployed_image_ids():
+    """Images recorded as deployed: attached to any Cluster or on a tag in any Release.
+
+    These are rescanned regardless of how old their release line is, because
+    what actually runs often lags the newest builds by several lines.
+    """
+    from .models import ClusterImage, Image
+
+    cluster_ids = set(ClusterImage.objects.values_list('image_id', flat=True))
+    release_ids = set(
+        Image.objects.filter(repository_tags__releases__isnull=False).values_list('uuid', flat=True)
+    )
+    return cluster_ids | release_ids
+
+
 @celery_app.task(name="Rescan Current Images")
-def rescan_current_images(max_images: int | None = None, **policy_overrides):
+def rescan_current_images(max_images: int | None = None, include_deployed: bool = True, **policy_overrides):
     """Re-run Grype from the stored SBOM for every currently selected image.
 
     Images are not pulled again: Grype re-matches the SBOM captured at scan
@@ -3772,7 +3787,9 @@ def rescan_current_images(max_images: int | None = None, **policy_overrides):
     rarely publish (and the third-party images they ship) do not keep stale
     findings. Tags are chosen with the same policy as the nightly repository
     scan; keyword overrides (release_line_depth, release_lines_limit, ...)
-    adjust it. Live scans are skipped and the stalest images go first.
+    adjust it. With ``include_deployed`` (default) images attached to a
+    Cluster or pinned by a Release are always included. Live scans are
+    skipped and the stalest images go first.
     """
     from django.db.models import Q
     from .models import Image
@@ -3784,7 +3801,10 @@ def rescan_current_images(max_images: int | None = None, **policy_overrides):
             raise ValueError(f'unknown selection option: {key}')
         policy[key] = value
 
-    candidates = Image.objects.filter(uuid__in=_current_image_ids(policy)).filter(
+    scope = _current_image_ids(policy)
+    if include_deployed:
+        scope |= _deployed_image_ids()
+    candidates = Image.objects.filter(uuid__in=scope).filter(
         Q(sbom_data__isnull=False) & ~Q(sbom_data={})
     )
     images = candidates.exclude(

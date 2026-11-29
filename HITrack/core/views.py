@@ -3771,6 +3771,98 @@ class ClusterViewSet(BaseViewSet):
             return Response({'error': 'Image is not attached to this cluster.'}, status=404)
         return Response(status=204)
 
+    @action(detail=True, methods=['post'], url_path='sync-images')
+    def sync_images(self, request, uuid=None):
+        """Make the cluster inventory exactly the posted image references.
+
+        Intended for automated feeders (e.g. ``kubectl get pods -A -o
+        jsonpath='{..image}'``): new references are attached (created when
+        unknown, unless ``create_missing`` is false), references no longer
+        posted are detached, and images that have never been scanned
+        successfully are queued for scanning (unless ``scan_new`` is false).
+        Detaching keeps the image and its scan history. An empty list is
+        refused unless ``allow_empty`` is true, so a broken feeder cannot wipe
+        an inventory by accident.
+        """
+        from .services.clusters import (
+            find_existing_image,
+            find_registry_for_reference,
+            normalize_image_reference,
+        )
+        from .services.scans import image_scan_is_active
+        from .tasks import _has_completed_image_scan, generate_sbom_and_create_components
+
+        values = self._image_values(request)
+        if values is None:
+            return Response({'images': ['Must be a list or newline-delimited string.']}, status=400)
+        create_missing = bool(request.data.get('create_missing', True))
+        scan_new = bool(request.data.get('scan_new', True))
+        allow_empty = bool(request.data.get('allow_empty', False))
+
+        references, invalid, seen = [], [], set()
+        for raw_value in values:
+            if not str(raw_value or '').strip():
+                continue
+            try:
+                reference = normalize_image_reference(raw_value)
+            except ValueError as exc:
+                invalid.append({'reference': str(raw_value).strip(), 'error': str(exc)})
+                continue
+            if reference.lower() not in seen:
+                seen.add(reference.lower())
+                references.append(reference)
+        if not references and not allow_empty:
+            return Response(
+                {'error': 'No valid image references posted; pass allow_empty=true to clear the inventory.',
+                 'invalid': invalid},
+                status=400,
+            )
+
+        cluster = self.get_object()
+        counts = {'attached': 0, 'already_attached': 0, 'created': 0, 'missing': 0, 'detached': 0}
+        kept_image_ids, missing, scheduled = set(), [], []
+        with transaction.atomic():
+            for reference in references:
+                image = find_existing_image(reference)
+                registry = find_registry_for_reference(reference)
+                if image is None:
+                    if not create_missing:
+                        counts['missing'] += 1
+                        missing.append(reference)
+                        continue
+                    image = Image.objects.create(
+                        name=reference, artifact_reference=reference, container_registry=registry,
+                    )
+                    counts['created'] += 1
+                elif registry and image.container_registry_id is None:
+                    image.container_registry = registry
+                    image.save(update_fields=['container_registry', 'updated_at'])
+                _link, attached = ClusterImage.objects.get_or_create(
+                    cluster=cluster, image=image, defaults={'source_reference': reference},
+                )
+                counts['attached' if attached else 'already_attached'] += 1
+                kept_image_ids.add(image.pk)
+            counts['detached'], _ = (
+                ClusterImage.objects.filter(cluster=cluster).exclude(image_id__in=kept_image_ids).delete()
+            )
+
+        if scan_new:
+            for image in Image.objects.filter(pk__in=kept_image_ids):
+                if _has_completed_image_scan(image) or image_scan_is_active(image):
+                    continue
+                Image.objects.filter(pk=image.pk).update(scan_status='pending', updated_at=timezone.now())
+                task = generate_sbom_and_create_components.delay(str(image.uuid), 'docker')
+                scheduled.append({'image_uuid': str(image.uuid), 'task_id': task.id})
+
+        return Response({
+            'cluster': {'uuid': str(cluster.uuid), 'name': cluster.name},
+            'summary': {**counts, 'inventory_size': len(kept_image_ids), 'scans_scheduled': len(scheduled),
+                        'invalid': len(invalid)},
+            'missing': missing,
+            'invalid': invalid,
+            'scheduled': scheduled,
+        })
+
 
 class ReleaseViewSet(BaseViewSet):
     """
