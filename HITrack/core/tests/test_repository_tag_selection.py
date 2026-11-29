@@ -109,3 +109,60 @@ class PeriodicRepositoryScanPolicyTests(TestCase):
                 'tag_candidates_limit': 750,
             },
         )
+
+
+class HelmSemverPrereleaseSelectionTests(SimpleTestCase):
+    """Helm chart versions are SemVer: any -suffix is a pre-release (branch/CI build)."""
+
+    POLICY = {
+        'selection_mode': 'latest_per_release_line',
+        'release_line_depth': 2,
+        'release_lines_limit': 2,
+        'include_prerelease': False,
+    }
+
+    def test_branch_and_coverage_builds_are_not_picked_as_releases(self):
+        # Real version lists from the unified Helm repository.
+        marketplace = ['11.2.3900-FEAT-1974', '11.2.3890-dev-43f3d', '11.2.3850', '11.1.3823']
+        branding = ['21.31.22-coverage', '21.31.21', '21.30.45']
+        oss = ['21.31.30', '21.31.29-coverage', '21.31.29', '21.30.32']
+
+        self.assertEqual(
+            _select_tags_for_scan(marketplace, semver_prereleases=True, **self.POLICY),
+            ['11.2.3850', '11.1.3823'],
+        )
+        self.assertEqual(
+            _select_tags_for_scan(branding, semver_prereleases=True, **self.POLICY),
+            ['21.31.21', '21.30.45'],
+        )
+        self.assertEqual(
+            _select_tags_for_scan(oss, semver_prereleases=True, **self.POLICY),
+            ['21.31.30', '21.30.32'],
+        )
+
+    def test_build_metadata_is_a_release_and_prereleases_can_be_opted_in(self):
+        self.assertEqual(
+            _select_tags_for_scan(['5.6.20+build.7', '5.6.19'], semver_prereleases=True, **self.POLICY),
+            ['5.6.20+build.7'],
+        )
+        policy = dict(self.POLICY, include_prerelease=True)
+        self.assertEqual(
+            _select_tags_for_scan(['21.31.22-coverage', '21.31.21'], semver_prereleases=True, **policy),
+            ['21.31.22-coverage'],
+        )
+
+    def test_snapshot_only_chart_still_falls_back_to_its_latest_tag(self):
+        self.assertEqual(
+            _select_tags_for_scan(['1.0.65-SNAPSHOT'], semver_prereleases=True, **self.POLICY),
+            ['1.0.65-SNAPSHOT'],
+        )
+
+    def test_container_variant_tags_are_unaffected_without_the_semver_flag(self):
+        # Docker tags are not SemVer: '-slim' is a variant of a release, and the
+        # semver rule is only enabled for Helm chart versions.
+        tags = ['17.2-slim', '16.6-slim', '16.5-slim']
+        self.assertEqual(_select_tags_for_scan(tags, **self.POLICY), ['17.2-slim', '16.6-slim'])
+        self.assertEqual(
+            _select_tags_for_scan(tags, semver_prereleases=True, **self.POLICY),
+            ['17.2-slim'],  # strict SemVer would treat every variant as pre-release
+        )

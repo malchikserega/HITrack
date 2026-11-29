@@ -3738,7 +3738,7 @@ def _current_image_ids(policy):
     from .models import Image, Repository, RepositoryTag
 
     image_ids = set()
-    repositories = Repository.objects.filter(status=True).only('uuid')
+    repositories = Repository.objects.filter(status=True).only('uuid', 'repository_type')
     for repository in repositories:
         tags = list(
             RepositoryTag.objects.filter(repository=repository).values_list('tag', flat=True)
@@ -3750,6 +3750,7 @@ def _current_image_ids(policy):
             release_lines_limit=policy['release_lines_limit'],
             include_prerelease=policy['include_prerelease'],
             scan_latest_alias=policy['scan_latest_alias'],
+            semver_prereleases=repository.repository_type == 'helm',
         )
         if not selected:
             continue
@@ -3966,8 +3967,16 @@ _PRERELEASE_RE = re.compile(
 )
 
 
-def _parse_release_tag(tag: str):
-    """Parse a release-like tag without treating bare build numbers as versions."""
+def _parse_release_tag(tag: str, semver_prereleases: bool = False):
+    """Parse a release-like tag without treating bare build numbers as versions.
+
+    ``semver_prereleases`` applies SemVer 2.0 semantics, which Helm chart
+    versions follow by specification: any ``-suffix`` marks a pre-release
+    (branch builds such as ``11.2.3900-FEAT-1974``, ``21.31.22-coverage``,
+    ``1.0.3-SNAPSHOT``) while ``+build`` metadata does not. Container tags are
+    not SemVer (``17-alpine`` is a release), so the default keeps the
+    historical label-based detection.
+    """
     normalized = str(tag or '').strip()
     match = _RELEASE_VERSION_RE.match(normalized)
     if not match:
@@ -3980,7 +3989,9 @@ def _parse_release_tag(tag: str):
     version = tuple(int(part) for part in version_text.split('.'))
     suffix = match.group('suffix') or ''
     prerelease_match = _PRERELEASE_RE.search(suffix)
-    prerelease = prerelease_match is not None
+    prerelease = prerelease_match is not None or (
+        semver_prereleases and suffix.split('+', 1)[0] != ''
+    )
     prerelease_rank = 3
     prerelease_number = 0
     if prerelease_match:
@@ -4008,8 +4019,13 @@ def _select_tags_for_scan(
     release_lines_limit=None,
     include_prerelease=False,
     scan_latest_alias=False,
+    semver_prereleases=False,
 ):
-    """Select registry tags according to a global periodic-scan policy."""
+    """Select registry tags according to a global periodic-scan policy.
+
+    Pass ``semver_prereleases=True`` for Helm chart versions (see
+    ``_parse_release_tag``).
+    """
     tags = [str(tag).strip() for tag in tags if str(tag or '').strip()]
     if not tags:
         return []
@@ -4040,7 +4056,7 @@ def _select_tags_for_scan(
     for position, tag in enumerate(tags):
         if tag.lower() == 'latest':
             continue
-        parsed = _parse_release_tag(tag)
+        parsed = _parse_release_tag(tag, semver_prereleases=semver_prereleases)
         if not parsed or (parsed['prerelease'] and not include_prerelease):
             continue
         padded_version = parsed['version'] + (0,) * max(0, depth - len(parsed['version']))
@@ -4139,7 +4155,7 @@ def scan_repository_tags(
         all_tag_tuples = []  # (tag_name, image_path or None)
         jfrog_new_style = registry.provider == 'jfrog' and repository.repo_key
 
-        def select_tags(tags):
+        def select_tags(tags, semver_prereleases=False):
             return _select_tags_for_scan(
                 tags,
                 selection_mode=effective_selection_mode,
@@ -4147,6 +4163,7 @@ def scan_repository_tags(
                 release_lines_limit=release_lines_limit,
                 include_prerelease=include_prerelease,
                 scan_latest_alias=scan_latest_alias,
+                semver_prereleases=semver_prereleases,
             )
 
         if registry.provider == 'jfrog' and jfrog_new_style:
@@ -4165,7 +4182,10 @@ def scan_repository_tags(
                 # Filter for this specific chart only
                 helm_entries = [(ver, chart) for ver, chart in helm_entries if chart == image_name]
                 if limited_selection and helm_entries:
-                    selected_versions = set(select_tags([version for version, _ in helm_entries]))
+                    selected_versions = set(select_tags(
+                        [version for version, _ in helm_entries],
+                        semver_prereleases=True,
+                    ))
                     helm_entries = [
                         (version, image_name)
                         for version, _ in helm_entries
@@ -4210,7 +4230,7 @@ def scan_repository_tags(
                     helm_entries = [
                         (version, chart)
                         for chart, versions in entries_by_chart.items()
-                        for version in select_tags(versions)
+                        for version in select_tags(versions, semver_prereleases=True)
                     ]
                 all_tag_tuples = [(ver, chart) for ver, chart in helm_entries]
                 logger.info(f"Found {len(all_tag_tuples)} Helm chart versions in {repository.name}" + (f" ({effective_selection_mode})" if limited_selection else ""))
