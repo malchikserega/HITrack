@@ -132,6 +132,30 @@ class TrackedKeySyncScopeTests(TestCase):
         self.assertEqual(result['status'], 'partial')
         self.assertTrue(any(error.get('repo_key') == 'helm-retired' for error in result['errors']))
 
+    @patch('core.services.jfrog_discovery.get_repo_images')
+    @patch('core.services.jfrog_discovery.get_catalog', return_value=(['vendor/old-toolset', 'kept/base'], None))
+    @patch('core.services.jfrog_discovery.get_repositories_rest')
+    @patch('core.services.jfrog_discovery.get_bearer_token', return_value='basic-token')
+    def test_only_new_helm_charts_are_activated_when_restricted(self, _token, get_repo_keys, _catalog, get_repo_images):
+        get_repo_keys.side_effect = lambda _url, _token, package_type: (
+            [('docker-hub', 'https://jfrog.example.test/artifactory/docker-hub')] if package_type == 'docker'
+            else [('helm-stable', 'https://jfrog.example.test/artifactory/helm-stable')]
+        )
+        get_repo_images.return_value = [
+            ('helm-stable/new-chart', 'https://jfrog.example.test/artifactory/helm-stable/new-chart', 'helm', 'helm-stable'),
+        ]
+        Repository.objects.create(
+            name='docker-hub/kept/base', url='https://jfrog.example.test/artifactory/docker-hub/kept/base',
+            repo_key='docker-hub', repository_type='docker', container_registry=self.registry, status=True,
+        )
+
+        sync_jfrog_registry_repositories(self.registry, activate_new=True, activate_new_package_types=['helm'])
+
+        status = dict(Repository.objects.values_list('name', 'status'))
+        self.assertTrue(status['helm-stable/new-chart'])
+        self.assertFalse(status['docker-hub/vendor/old-toolset'])
+        self.assertTrue(status['docker-hub/kept/base'])  # existing choice untouched
+
     @patch('core.tasks.sync_single_jfrog_registry.apply_async')
     def test_only_tracked_keys_passes_the_keys_hitrack_already_tracks(self, apply_async):
         apply_async.return_value = type('AsyncResult', (), {'id': 'task-1'})()

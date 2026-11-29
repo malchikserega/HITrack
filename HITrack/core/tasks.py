@@ -4893,6 +4893,7 @@ def sync_single_jfrog_registry(
     max_projects_per_repo_key: int | None = None,
     batch_size: int = 500,
     repo_keys: list[str] | None = None,
+    activate_new_package_types: list[str] | None = None,
 ):
     """Discover and persist applications for one JFrog registry.
 
@@ -4942,6 +4943,7 @@ def sync_single_jfrog_registry(
             max_projects_per_repo_key=max_projects_per_repo_key,
             batch_size=batch_size,
             repo_keys=repo_keys,
+            activate_new_package_types=activate_new_package_types,
         )
         result['task_name'] = 'Sync Single JFrog Registry'
         result['timestamp'] = timezone.now().isoformat()
@@ -4970,6 +4972,7 @@ def sync_jfrog_repositories(
     batch_size: int = 500,
     repo_keys: list[str] | None = None,
     only_tracked_keys: bool = False,
+    activate_new_package_types: list[str] | None = None,
 ):
     """Queue one independent discovery job for every selected JFrog registry.
 
@@ -5003,6 +5006,8 @@ def sync_jfrog_repositories(
         'max_projects_per_repo_key': options['max_projects_per_repo_key'],
         'batch_size': options['batch_size'],
     }
+    if activate_new_package_types is not None:
+        child_kwargs['activate_new_package_types'] = list(activate_new_package_types)
     results = []
     for registry in registries:
         registry_kwargs = dict(child_kwargs)

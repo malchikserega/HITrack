@@ -50,12 +50,20 @@ def schedule_tasks(apps, schema_editor):
         defaults={
             'task': SYNC_REGISTERED_TASK,
             'crontab': daily,
-            'kwargs': json.dumps({'only_tracked_keys': True, 'activate_new': True}),
+            'kwargs': json.dumps({
+                'only_tracked_keys': True,
+                'activate_new': True,
+                # New Helm charts are scanned automatically (whole-repository
+                # import). New docker entries, e.g. images cached by a Docker
+                # Hub remote, are created inactive for manual review.
+                'activate_new_package_types': ['helm'],
+            }),
             'enabled': True,
             'description': (
                 'Discovers new projects inside the Artifactory repository keys HITrack '
-                'already tracks and activates them, keeping whole-repository imports '
-                'complete. Never walks other repository keys on the instance.'
+                'already tracks. New Helm charts are activated, keeping whole-repository '
+                'imports complete; new docker entries are added inactive for review. '
+                'Never walks other repository keys on the instance.'
             ),
         },
     )

@@ -195,8 +195,14 @@ def sync_jfrog_registry_repositories(
     max_projects_per_repo_key=None,
     batch_size=500,
     repo_keys=None,
+    activate_new_package_types=None,
 ):
     """Synchronize discoverable JFrog applications for one registry.
+
+    ``activate_new_package_types`` (e.g. ``['helm']``) narrows ``activate_new``
+    to those package types: other newly discovered projects are created
+    inactive, visible for review but not scanned. Existing repositories never
+    change status.
 
     ``repo_keys`` restricts discovery to those Artifactory repository keys.
     Every project inside a selected key is still imported (whole-repository
@@ -297,7 +303,10 @@ def sync_jfrog_registry_repositories(
                     repo_key,
                     project,
                     package_type,
-                    activate_new,
+                    activate_new and (
+                        activate_new_package_types is None
+                        or package_type in activate_new_package_types
+                    ),
                 ))
             except ValueError as exc:
                 errors.append({
