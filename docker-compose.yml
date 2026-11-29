@@ -176,6 +176,7 @@ services:
 
   httpd:
     image: httpd:latest
+    restart: always
     ports:
       - "127.0.0.1:1337:80"
     volumes:
