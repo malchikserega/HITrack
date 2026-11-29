@@ -2176,6 +2176,7 @@ def generate_sbom_and_create_components(
             # Reset stale Grype data so the follow-up vulnerability scan is always rerun.
             image.grype_data = None
             image.grype_db_built = None
+            image.grype_fingerprint = None
             image.vulnerability_summary = None
             image.scan_status = 'in_process'
             lineage_update_fields = _apply_image_lineage_fields(image)
@@ -2185,6 +2186,7 @@ def generate_sbom_and_create_components(
                     'sbom_data',
                     'grype_data',
                     'grype_db_built',
+                    'grype_fingerprint',
                     'vulnerability_summary',
                     'scan_status',
                     *lineage_update_fields,
@@ -3212,216 +3214,26 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None
             from .services.scans import renew_scan_lease
             renew_scan_lease(scan_run_uuid)
         image = Image.objects.get(uuid=image_uuid)
-        if scan_results is None:
+        results_passed = scan_results is not None
+        if not results_passed:
             scan_results = image.grype_data
         if not scan_results:
             raise ValueError(f"No Grype results stored for image {image_uuid}")
         matches = scan_results.get('matches', [])
         eol_update_fields = _apply_image_os_eol_fields(image, grype_data=scan_results)
 
-        # Collect unique names/versions/ids
-        component_names = set()
-        component_versions_set = set()
-        vuln_ids = set()
-        for match in matches:
-            artifact = match.get('artifact', {})
-            component_name = artifact.get('name')
-            component_version = artifact.get('version')
-            if component_name:
-                component_names.add(component_name)
-            if component_name and component_version:
-                component_versions_set.add((component_name, component_version))
-            vulnerability_data = match.get('vulnerability', {})
-            vuln_id = vulnerability_data.get('id', '')
-            if vuln_id:
-                vuln_ids.add(vuln_id)
-
-        # Bulk create Components with optimized query
-        existing_components = {c.name: c for c in Component.objects.filter(name__in=component_names)}
-        new_components = [Component(name=name) for name in component_names if name not in existing_components]
-        if new_components:
-            Component.objects.bulk_create(new_components, ignore_conflicts=True)
-            # Refresh cache only if new components were created
-            existing_components.update({c.name: c for c in Component.objects.filter(
-                name__in=[nc.name for nc in new_components]
-            )})
-
-        # Bulk create Vulnerabilities with optimized query
-        existing_vulns = {v.vulnerability_id: v for v in Vulnerability.objects.filter(vulnerability_id__in=vuln_ids)}
-        new_vulnerability_ids = [vid for vid in vuln_ids if vid not in existing_vulns]
-        new_vulns = [Vulnerability(vulnerability_id=vid) for vid in new_vulnerability_ids]
-        if new_vulns:
-            Vulnerability.objects.bulk_create(new_vulns, ignore_conflicts=True)
-            # Refresh cache only if new vulnerabilities were created
-            existing_vulns.update({v.vulnerability_id: v for v in Vulnerability.objects.filter(
-                vulnerability_id__in=[nv.vulnerability_id for nv in new_vulns]
-            )})
+        from .services.grype_processing import apply_grype_matches, structural_fingerprint
+        fingerprint = structural_fingerprint(matches)
+        structural = image.grype_fingerprint != fingerprint
+        applied = apply_grype_matches(image, matches, structural=structural)
+        existing_vulns = applied['vulnerabilities']
+        if applied['new_vulnerabilities']:
             # Queue only after rows are visible in the database. Routing sends
             # this work to the isolated enrichment worker, so image scanning is
             # not blocked by external CVE/KEV/EPSS sources.
-            _schedule_vulnerability_enrichment([
-                existing_vulns[vulnerability_id]
-                for vulnerability_id in new_vulnerability_ids
-                if vulnerability_id in existing_vulns
-            ])
-
-        # Bulk create ComponentVersions with optimized query
-        existing_versions = {(cv.component.name, cv.version): cv for cv in ComponentVersion.objects.filter(
-            component__name__in=component_names,
-            version__in=[v for _, v in component_versions_set]
-        ).select_related('component')}
-        new_versions = [
-            ComponentVersion(component=existing_components[name], version=version)
-            for (name, version) in component_versions_set if (name, version) not in existing_versions
-        ]
-        if new_versions:
-            ComponentVersion.objects.bulk_create(new_versions, ignore_conflicts=True)
-            # Refresh cache only if new versions were created
-            existing_versions.update({(cv.component.name, cv.version): cv for cv in ComponentVersion.objects.filter(
-                component__name__in=[nv.component.name for nv in new_versions],
-                version__in=[nv.version for nv in new_versions]
-            ).select_related('component')})
-
-        # Pre-load component versions already linked to this image to avoid per-match EXISTS queries
-        _linked_cv_pks = set(image.component_versions.values_list('pk', flat=True))
-
-        # Process each match
-        for match in matches:
-            vulnerability_data = match.get('vulnerability', {})
-            vuln_id = vulnerability_data.get('id', '')
-            severity = vulnerability_data.get('severity', 'UNKNOWN').upper()
-            if severity not in {'CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'NEGLIGIBLE', 'UNKNOWN'}:
-                severity = 'UNKNOWN'
-            description = vulnerability_data.get('description', '')
-            vuln_type = 'CVE'
-            if vuln_id.startswith('GHSA-'):
-                vuln_type = 'GHSA'
-            elif vuln_id.startswith('RUSTSEC-'):
-                vuln_type = 'RUSTSEC'
-            elif vuln_id.startswith('PYSEC-'):
-                vuln_type = 'PYSEC'
-            elif vuln_id.startswith('NPM-'):
-                vuln_type = 'NPM'
-            epss_score = 0.0
-            epss_data = vulnerability_data.get('epss', [])
-            if isinstance(epss_data, list) and epss_data:
-                epss_score = epss_data[0].get('epss', 0.0)
-            elif isinstance(epss_data, (int, float)):
-                epss_score = float(epss_data)
-
-            # Get or create vulnerability (safe for parallel)
-            vulnerability, _ = Vulnerability.objects.get_or_create(
-                vulnerability_id=vuln_id,
-                defaults={
-                    'vulnerability_type': vuln_type,
-                    'severity': severity,
-                    'description': description,
-                    'epss': epss_score
-                }
-            )
-            # Update fields if needed
-            updated = False
-            if vulnerability.severity != severity:
-                vulnerability.severity = severity
-                updated = True
-            if vulnerability.description != description:
-                vulnerability.description = description
-                updated = True
-            if vulnerability.epss != epss_score:
-                vulnerability.epss = epss_score
-                updated = True
-            if updated:
-                vulnerability.save()
-
-            artifact = match.get('artifact', {})
-            component_name = artifact.get('name')
-            component_type = artifact.get('type', 'unknown')
-            component_version = artifact.get('version')
-            purl = artifact.get('purl')
-            cpes = artifact.get('cpes', [])
-            locations = artifact.get('locations', [])
-
-            if component_name and component_version:
-                # Get or create component (safe for parallel)
-                identity = component_identity(purl, component_type, component_name)
-                component = Component.objects.filter(identity=identity).order_by('created_at').first()
-                if component is None:
-                    component = Component.objects.create(
-                        identity=identity, name=component_name, type=component_type,
-                    )
-                # Update type if needed
-                if component.type == 'unknown' and component_type != 'unknown':
-                    component.type = component_type
-                    component.save()
-                # Get or create component version (safe for parallel)
-                component_version_obj, _ = ComponentVersion.objects.get_or_create(
-                    version=component_version,
-                    component=component,
-                    defaults={'purl': purl, 'cpes': cpes}
-                )
-                # Update purl/cpes if needed
-                updated = False
-                if purl and not component_version_obj.purl:
-                    component_version_obj.purl = purl
-                    updated = True
-                if cpes and not component_version_obj.cpes:
-                    component_version_obj.cpes = cpes
-                    updated = True
-                if updated:
-                    component_version_obj.save()
-
-                fix_metadata = _determine_fix_metadata(component_version_obj, vulnerability_data)
-
-                # Link image to component version (use in-memory set to skip DB check)
-                if component_version_obj.pk not in _linked_cv_pks:
-                    component_version_obj.images.add(image)
-                    _linked_cv_pks.add(component_version_obj.pk)
-                    logger.info(f"Linked component version {component_version} to image {image.name}")
-                
-                # Process component locations
-                for location in locations:
-                    path = location.get('path', '')
-                    layer_id = location.get('layerID', '')
-                    access_path = location.get('accessPath', '')
-                    annotations = location.get('annotations', {})
-                    
-                    # Determine evidence type from annotations
-                    evidence_type = 'unknown'
-                    if annotations:
-                        evidence = annotations.get('evidence', '')
-                        if evidence == 'primary':
-                            evidence_type = 'primary'
-                        elif evidence == 'supporting':
-                            evidence_type = 'supporting'
-                    
-                    # Create or update component location
-                    ComponentLocation.objects.get_or_create(
-                        component_version=component_version_obj,
-                        image=image,
-                        path=path,
-                        defaults={
-                            'layer_id': layer_id,
-                            'access_path': access_path,
-                            'evidence_type': evidence_type,
-                            'annotations': annotations
-                        }
-                    )
-                
-                # Get or create CVV (safe for parallel)
-                cvv, _ = ComponentVersionVulnerability.objects.get_or_create(
-                    component_version=component_version_obj,
-                    vulnerability=vulnerability,
-                    defaults=fix_metadata,
-                )
-                # Update fix info if needed
-                if not _:
-                    updated = False
-                    for field_name, field_value in fix_metadata.items():
-                        if getattr(cvv, field_name) != field_value:
-                            setattr(cvv, field_name, field_value)
-                            updated = True
-                    if updated:
-                        cvv.save(update_fields=['fixable', 'fix', 'fix_state', 'fix_status', 'fix_versions', 'updated_at'])
+            _schedule_vulnerability_enrichment(applied['new_vulnerabilities'])
+        if not applied['structural']:
+            logger.info(f"Grype matches for image {image_uuid} unchanged; refreshed vulnerability and fix data only")
 
         from .services.threat_intel_index import grype_db_built, record_vulnerability_aliases
         record_vulnerability_aliases(matches, existing_vulns)
@@ -3430,12 +3242,17 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None
         from .utils.image_vulnerability_summary import build_grype_vulnerability_summary
         image.vulnerability_summary = build_grype_vulnerability_summary(scan_results)
         image.scan_status = 'success'
-        image.grype_data = scan_results
         image.grype_db_built = grype_db_built(scan_results)
-        image.save(update_fields=[
-            'scan_status', 'grype_data', 'grype_db_built', 'vulnerability_summary',
+        image.grype_fingerprint = fingerprint
+        update_fields = [
+            'scan_status', 'grype_db_built', 'grype_fingerprint', 'vulnerability_summary',
             *eol_update_fields, 'updated_at',
-        ])
+        ]
+        if results_passed:
+            # The report came with the call; when loaded from the image it is already stored.
+            image.grype_data = scan_results
+            update_fields.append('grype_data')
+        image.save(update_fields=update_fields)
         if scan_run_uuid:
             from .services.scans import store_raw_artifact
             from .models import ScanRun

@@ -161,6 +161,9 @@ class Image(models.Model):
     # Build time of the Grype vulnerability database behind ``grype_data``.
     # Findings cannot reflect advisories published after it.
     grype_db_built = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Hash of the package/vulnerability/location set last applied from grype_data; lets
+    # re-processing skip unchanged image links and locations.
+    grype_fingerprint = models.CharField(max_length=64, null=True, blank=True)
     vulnerability_summary = models.JSONField(null=True, blank=True)
     scan_status = models.CharField(
         max_length=32,
