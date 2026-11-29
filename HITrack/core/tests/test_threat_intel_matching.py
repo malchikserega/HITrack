@@ -72,6 +72,29 @@ class GrypeIndexTests(TestCase):
         )
 
 
+class BackfillTests(TestCase):
+    def test_backfill_reads_aliases_and_db_build_time_from_stored_results(self):
+        from core.tasks import backfill_threat_intel_index
+
+        Vulnerability.objects.create(vulnerability_id='GHSA-aaaa-bbbb-cccc', severity='HIGH')
+        image = Image.objects.create(name='reg/app:1', scan_status='success', grype_data={
+            'descriptor': {'db': {'status': {'built': '2026-04-09T06:44:43Z'}}},
+            'matches': [
+                {'vulnerability': {'id': 'GHSA-aaaa-bbbb-cccc', 'description': 'x' * 100},
+                 'relatedVulnerabilities': [{'id': 'CVE-2026-1', 'description': 'y'}]},
+                {'vulnerability': {'id': 'CVE-2026-3'}},
+            ],
+        })
+        Image.objects.create(name='reg/empty:1', scan_status='success', grype_data={'matches': []})
+
+        result = backfill_threat_intel_index()
+
+        self.assertEqual(result['images_processed'], 2)
+        image.refresh_from_db()
+        self.assertEqual(image.grype_db_built, datetime(2026, 4, 9, 6, 44, 43, tzinfo=UTC))
+        self.assertEqual(list(VulnerabilityAlias.objects.values_list('alias', flat=True)), ['CVE-2026-1'])
+
+
 class PresenceMatchingTests(TestCase):
     def setUp(self):
         chart = Repository.objects.create(name='helm/app', url='https://x/helm/app', repository_type='helm', status=True)

@@ -3848,25 +3848,56 @@ def rescan_current_images(max_images: int | None = None, include_deployed: bool 
     }
 
 
+# [[match vulnerability id, [related ids]], ...] for matches that have related IDs.
+_GRYPE_RELATED_IDS_SQL = """
+    SELECT jsonb_agg(jsonb_build_array(
+        m->'vulnerability'->>'id',
+        jsonb_path_query_array(m->'relatedVulnerabilities', '$[*].id')
+    ))
+    FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof("core_image"."grype_data"->'matches') = 'array'
+             THEN "core_image"."grype_data"->'matches' ELSE '[]'::jsonb END
+    ) AS m
+    WHERE jsonb_typeof(m->'relatedVulnerabilities') = 'array'
+      AND jsonb_array_length(m->'relatedVulnerabilities') > 0
+"""
+
+
 @celery_app.task(name="Backfill Threat Intel Index", time_limit=4 * 3600, soft_time_limit=4 * 3600 - 300)
-def backfill_threat_intel_index(only_missing: bool = True, chunk_size: int = 20):
+def backfill_threat_intel_index(only_missing: bool = True, chunk_size: int = 50):
     """Fill vulnerability aliases and Grype DB build times from stored Grype results.
 
     New scans record both; this covers results stored before they existed.
+    Only the descriptor and the match IDs are read (via KeyTransform), in
+    primary-key batches, so large Grype documents never reach Python.
     """
+    from django.db.models import JSONField
+    from django.db.models.expressions import RawSQL
+    from django.db.models.fields.json import KeyTransform
     from .models import Image
     from .services.threat_intel_index import grype_db_built, record_vulnerability_aliases
 
     images = Image.objects.filter(grype_data__isnull=False)
     if only_missing:
         images = images.filter(grype_db_built__isnull=True)
+    image_ids = list(images.values_list('pk', flat=True))
     processed = aliases = 0
-    for image in images.only('uuid', 'grype_data', 'grype_db_built').iterator(chunk_size=chunk_size):
-        aliases += record_vulnerability_aliases((image.grype_data or {}).get('matches'))
-        built = grype_db_built(image.grype_data)
-        if built and built != image.grype_db_built:
-            Image.objects.filter(pk=image.pk).update(grype_db_built=built)
-        processed += 1
+    for start in range(0, len(image_ids), chunk_size):
+        rows = Image.objects.filter(pk__in=image_ids[start:start + chunk_size]).annotate(
+            descriptor=KeyTransform('descriptor', 'grype_data'),
+            related=RawSQL(_GRYPE_RELATED_IDS_SQL, [], output_field=JSONField()),
+        ).values_list('pk', 'descriptor', 'related')
+        for pk, descriptor, related in rows:
+            matches = [
+                {'vulnerability': {'id': vulnerability_id},
+                 'relatedVulnerabilities': [{'id': alias} for alias in alias_ids or []]}
+                for vulnerability_id, alias_ids in related or []
+            ]
+            aliases += record_vulnerability_aliases(matches)
+            built = grype_db_built({'descriptor': descriptor})
+            if built:
+                Image.objects.filter(pk=pk).update(grype_db_built=built)
+            processed += 1
     logger.info('Backfill Threat Intel Index: %s images, %s alias pairs offered', processed, aliases)
     return {
         'status': 'success',
