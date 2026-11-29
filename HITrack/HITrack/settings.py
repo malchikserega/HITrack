@@ -314,6 +314,7 @@ CELERY_TASK_ROUTES = {
     'Rescan All Images with SBOM': {'queue': 'light', 'routing_key': 'light'},
     'Monitor Mass Rescan Progress': {'queue': 'light', 'routing_key': 'light'},
     'Reconcile Stale Scan States': {'queue': 'light', 'routing_key': 'light'},
+    'Rescan Current Images': {'queue': 'light', 'routing_key': 'light'},
     'Update Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},
     'Update All Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},
     'Update Deb Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},

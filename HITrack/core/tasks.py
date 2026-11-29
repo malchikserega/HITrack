@@ -3696,7 +3696,127 @@ def rescan_all_images_with_sbom():
         }
 
 
-@celery_app.task(name="Monitor Mass Rescan Progress") 
+CURRENT_IMAGES_DEFAULT_POLICY = {
+    'selection_mode': 'latest_per_release_line',
+    'release_line_depth': 2,
+    'release_lines_limit': 2,
+    'include_prerelease': False,
+    'scan_latest_alias': False,
+}
+_SELECTION_POLICY_KEYS = tuple(CURRENT_IMAGES_DEFAULT_POLICY)
+
+
+def _nightly_selection_policy():
+    """The tag-selection policy of the enabled periodic repository scan, if any."""
+    import json
+    from django_celery_beat.models import PeriodicTask
+
+    policy = dict(CURRENT_IMAGES_DEFAULT_POLICY)
+    periodic = (
+        PeriodicTask.objects.filter(task='Periodic Repository Scan', enabled=True)
+        .order_by('id').first()
+    )
+    if periodic is None:
+        return policy
+    try:
+        kwargs = json.loads(periodic.kwargs or '{}')
+    except (TypeError, ValueError):
+        return policy
+    for key in _SELECTION_POLICY_KEYS:
+        if key in kwargs:
+            policy[key] = kwargs[key]
+    return policy
+
+
+def _current_image_ids(policy):
+    """Images on the tags the repository scan currently selects, per enabled repository.
+
+    This is the set worth re-matching against a fresh vulnerability database:
+    the newest tag of each tracked release line, including charts that have not
+    published anything new for months (their third-party images still run).
+    """
+    from .models import Image, Repository, RepositoryTag
+
+    image_ids = set()
+    repositories = Repository.objects.filter(status=True).only('uuid')
+    for repository in repositories:
+        tags = list(
+            RepositoryTag.objects.filter(repository=repository).values_list('tag', flat=True)
+        )
+        selected = _select_tags_for_scan(
+            tags,
+            selection_mode=policy['selection_mode'],
+            release_line_depth=policy['release_line_depth'],
+            release_lines_limit=policy['release_lines_limit'],
+            include_prerelease=policy['include_prerelease'],
+            scan_latest_alias=policy['scan_latest_alias'],
+        )
+        if not selected:
+            continue
+        image_ids.update(
+            Image.objects.filter(
+                repository_tags__repository=repository,
+                repository_tags__tag__in=selected,
+            ).values_list('uuid', flat=True)
+        )
+    return image_ids
+
+
+@celery_app.task(name="Rescan Current Images")
+def rescan_current_images(max_images: int | None = None, **policy_overrides):
+    """Re-run Grype from the stored SBOM for every currently selected image.
+
+    Images are not pulled again: Grype re-matches the SBOM captured at scan
+    time against today's vulnerability database, so long-lived charts that
+    rarely publish (and the third-party images they ship) do not keep stale
+    findings. Tags are chosen with the same policy as the nightly repository
+    scan; keyword overrides (release_line_depth, release_lines_limit, ...)
+    adjust it. Live scans are skipped and the stalest images go first.
+    """
+    from django.db.models import Q
+    from .models import Image
+    from .services.scans import live_active_images
+
+    policy = _nightly_selection_policy()
+    for key, value in policy_overrides.items():
+        if key not in _SELECTION_POLICY_KEYS:
+            raise ValueError(f'unknown selection option: {key}')
+        policy[key] = value
+
+    candidates = Image.objects.filter(uuid__in=_current_image_ids(policy)).filter(
+        Q(sbom_data__isnull=False) & ~Q(sbom_data={})
+    )
+    images = candidates.exclude(
+        uuid__in=live_active_images(candidates).values('uuid')
+    ).order_by('updated_at')
+    if max_images is not None:
+        images = images[:max(int(max_images), 0)]
+
+    scheduled = 0
+    errors = 0
+    for image in images:
+        try:
+            scan_image_with_grype.apply_async(args=[str(image.uuid)])
+            scheduled += 1
+        except Exception as exc:
+            errors += 1
+            logger.error("Could not schedule Grype rescan for %s: %s", image.name, exc)
+
+    logger.info(
+        "Rescan Current Images: scheduled %s Grype rescans (%s errors) with policy %s",
+        scheduled, errors, policy,
+    )
+    return {
+        'status': 'success' if not errors else 'partial',
+        'task_name': 'Rescan Current Images',
+        'policy': policy,
+        'images_scheduled': scheduled,
+        'scheduling_errors': errors,
+        'timestamp': timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Monitor Mass Rescan Progress")
 def monitor_mass_rescan_progress():
     """
     Monitor the progress of mass rescan by checking scan_status of images with SBOM.
@@ -4772,8 +4892,12 @@ def sync_single_jfrog_registry(
     catalog_page_size: int = 500,
     max_projects_per_repo_key: int | None = None,
     batch_size: int = 500,
+    repo_keys: list[str] | None = None,
 ):
-    """Discover and persist applications for one JFrog registry."""
+    """Discover and persist applications for one JFrog registry.
+
+    ``repo_keys`` limits discovery to those Artifactory repository keys.
+    """
     from .models import ContainerRegistry
     from .services.jfrog_discovery import sync_jfrog_registry_repositories
 
@@ -4817,6 +4941,7 @@ def sync_single_jfrog_registry(
             catalog_page_size=catalog_page_size,
             max_projects_per_repo_key=max_projects_per_repo_key,
             batch_size=batch_size,
+            repo_keys=repo_keys,
         )
         result['task_name'] = 'Sync Single JFrog Registry'
         result['timestamp'] = timezone.now().isoformat()
@@ -4843,9 +4968,17 @@ def sync_jfrog_repositories(
     catalog_page_size: int = 500,
     max_projects_per_repo_key: int | None = None,
     batch_size: int = 500,
+    repo_keys: list[str] | None = None,
+    only_tracked_keys: bool = False,
 ):
-    """Queue one independent discovery job for every selected JFrog registry."""
-    from .models import ContainerRegistry
+    """Queue one independent discovery job for every selected JFrog registry.
+
+    ``only_tracked_keys`` (used by the scheduled sync) limits each registry to
+    the Artifactory repository keys HITrack already tracks for it, so new
+    projects inside those keys are picked up while unrelated keys on the
+    instance are never activated. An explicit ``repo_keys`` list wins.
+    """
+    from .models import ContainerRegistry, Repository
     from .services.jfrog_discovery import validate_discovery_options
 
     options = validate_discovery_options(
@@ -4872,10 +5005,28 @@ def sync_jfrog_repositories(
     }
     results = []
     for registry in registries:
+        registry_kwargs = dict(child_kwargs)
+        if repo_keys is not None:
+            registry_kwargs['repo_keys'] = list(repo_keys)
+        elif only_tracked_keys:
+            tracked = sorted(
+                key for key in Repository.objects.filter(container_registry=registry)
+                .exclude(repo_key='').values_list('repo_key', flat=True).distinct()
+                if key
+            )
+            if not tracked:
+                results.append({
+                    'registry': registry.name,
+                    'registry_uuid': str(registry.uuid),
+                    'status': 'skipped',
+                    'reason': 'no tracked repository keys',
+                })
+                continue
+            registry_kwargs['repo_keys'] = tracked
         try:
             async_result = sync_single_jfrog_registry.apply_async(
                 args=[str(registry.uuid)],
-                kwargs=child_kwargs,
+                kwargs=registry_kwargs,
             )
             results.append({
                 'registry': registry.name,
