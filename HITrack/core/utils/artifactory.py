@@ -9,10 +9,8 @@ operations with Artifactory container repositories.
 
 # Standard library imports
 import base64
-import json
 import logging
 import re
-import subprocess
 from typing import Any, Dict, Generator, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -20,6 +18,7 @@ from urllib.parse import urlparse
 import requests
 import yaml
 
+from .docker_digest import digest_from_docker_pull
 from .helm import extract_images_from_chart_blob
 
 logger = logging.getLogger(__name__)
@@ -29,21 +28,7 @@ PAGE_SIZE = 500
 
 
 def _digest_from_docker_pull(image_ref: str) -> Optional[str]:
-    """Resolve a digest through Docker without invoking a shell."""
-    try:
-        subprocess.run(["docker", "pull", image_ref], capture_output=True, check=True)
-        result = subprocess.run(
-            ["docker", "inspect", image_ref],
-            capture_output=True,
-            check=True,
-            text=True,
-        )
-        inspect_data = json.loads(result.stdout)
-        repo_digests = inspect_data[0].get('RepoDigests', []) if inspect_data else []
-        return repo_digests[0].split('@', 1)[1] if repo_digests and '@' in repo_digests[0] else None
-    except Exception as exc:
-        logger.warning("Docker digest fallback failed for %s: %s", image_ref, exc)
-        return None
+    return digest_from_docker_pull(image_ref)
 
 
 def _artifactory_registry_hostname(registry_url: str) -> str:
