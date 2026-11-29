@@ -29,7 +29,7 @@ from core.utils.advisory_packages import find_component_versions_by_names, parse
 logger = logging.getLogger(__name__)
 
 # A Grype database built this soon after publication may still miss an advisory.
-FEED_LAG = timedelta(days=2)
+FEED_LAG = timedelta(days=1)
 _UPSTREAM_RE = re.compile(r'[?&]upstream=([^&#]+)', re.IGNORECASE)
 _RPM_NAME_RE = re.compile(r'^(.+?)-\d')
 
