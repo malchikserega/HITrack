@@ -3190,10 +3190,14 @@ def _schedule_vulnerability_enrichment(vulnerabilities) -> list[str]:
 
 
 @celery_app.task(name="Process Grype Scan Results")
-def process_grype_scan_results(image_uuid: str, scan_results: dict, scan_run_uuid: str | None = None):
+def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None, scan_run_uuid: str | None = None):
     """
     Process Grype scan results for an image and update the database with vulnerability information.
     Optimized for bulk operations and safe parallel execution.
+
+    ``scan_results`` may be omitted, in which case the Grype report already stored on
+    ``Image.grype_data`` is used. Callers should omit it: Grype reports run to tens of
+    megabytes and must not travel through the broker.
     """
     from .models import Image, Component, ComponentVersion, Vulnerability, ComponentVersionVulnerability, VulnerabilityDetails, ComponentLocation
     from .services.purl import component_identity
@@ -3208,6 +3212,10 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict, scan_run_uui
             from .services.scans import renew_scan_lease
             renew_scan_lease(scan_run_uuid)
         image = Image.objects.get(uuid=image_uuid)
+        if scan_results is None:
+            scan_results = image.grype_data
+        if not scan_results:
+            raise ValueError(f"No Grype results stored for image {image_uuid}")
         matches = scan_results.get('matches', [])
         eol_update_fields = _apply_image_os_eol_fields(image, grype_data=scan_results)
 
@@ -3572,7 +3580,9 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
             logger.info(f"Saved Grype results for image {image_uuid}")
 
             # Process Grype results (this will set status to 'success' when done)
-            process_grype_scan_results.delay(str(image_uuid), grype_results, scan_run_uuid)
+            # Pass only the UUID: the report is already stored on the image, and a
+            # multi-megabyte broker message per scan exhausts Redis during bulk rescans.
+            process_grype_scan_results.delay(str(image_uuid), None, scan_run_uuid)
             
             logger.info(f"Successfully scanned image {image_uuid} with Grype")
             return {
