@@ -42,8 +42,8 @@ def refuse_if_reports_not_exported(apps, schema_editor):
 class Migration(migrations.Migration):
     """Step (b): drop the report JSON columns once every report is an artifact.
 
-    Dropping a column does not return its space to the OS; see the operator
-    notes for the VACUUM FULL that does.
+    Dropping a column does not return its space to the OS; see "Scan reports moved
+    out of the database" in docs/operations.md for the VACUUM FULL that does.
     """
 
     dependencies = [

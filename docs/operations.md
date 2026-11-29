@@ -79,6 +79,25 @@ docker compose ps
 
 Migration `0022_remove_repository_image_fallback_repositories` removes the obsolete repository-level Helm fallback field. Before applying it to an older database, verify that every required fallback is present on the associated Container Registry. The migration intentionally does not copy ambiguous repository-level values.
 
+### Scan reports moved out of the database (migrations 0038–0040)
+
+SBOM and Grype reports are stored as gzip files under `/storage/media/scan-artifacts/<image>/<kind>/<sha256>.json.gz`, and `core_image` keeps only pointers to the current ones. Migration `0039_drop_image_report_json` drops the old `sbom_data`/`grype_data` columns and refuses to run while any report exists only in those columns. On a database that already holds scans, the automatic `migrate` in the API entrypoint therefore stops at 0039 until the reports are exported. Upgrade in this order:
+
+```bash
+docker compose stop hitrack-api worker-light worker-scan worker-enrichment beat
+docker compose build
+docker compose run --rm --no-deps --entrypoint python hitrack-api manage.py migrate core 0038
+docker compose run --rm --no-deps --entrypoint python hitrack-api manage.py export_image_reports_to_artifacts
+docker compose run --rm --no-deps --entrypoint python hitrack-api manage.py export_image_reports_to_artifacts --verify
+docker compose up -d
+```
+
+The export prints its progress with the last image UUID; resume an interrupted run with `--start-after <uuid>`. `--dry-run` and `--limit N` are available for a trial run. `--verify` checks that every report still in `core_image` has an artifact with the same checksum.
+
+Dropping the columns does not return their space to the operating system. To reclaim it, run `VACUUM FULL core_image;` in PostgreSQL with the API, workers and Beat stopped; it locks the table exclusively while it rewrites it.
+
+Each image keeps its newest `HITRACK_SCAN_ARTIFACT_RETENTION` artifacts per report kind (default 2). Older ones are pruned after every scan and daily by the `Prune Scan Artifacts` task (06:15 UTC).
+
 ## Image Vulnerability Summary Backfill
 
 Run this once after an upgrade that changes image counter, ecosystem, unique-vulnerability, or fix-summary semantics:
