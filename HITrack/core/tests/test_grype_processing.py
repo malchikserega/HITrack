@@ -21,6 +21,7 @@ from core.services.grype_processing import (
 )
 from core.services.purl import component_identity
 from core.tasks import _determine_fix_metadata, process_grype_scan_results
+from core.tests.report_storage import TempMediaMixin, attach_reports
 
 
 def legacy_apply(image, matches):
@@ -204,13 +205,13 @@ class BatchedProcessingParityTests(TestCase):
 
 @patch('core.tasks.update_vulnerability_details_bulk.apply_async',
        return_value=SimpleNamespace(id='enrichment-task'))
-class FingerprintSkipTests(TestCase):
+class FingerprintSkipTests(TempMediaMixin, TestCase):
     def setUp(self):
         self.report = {'matches': [
             match('CVE-2026-1000', 'openssl', '3.0.0', epss=0.1, fix={'state': 'not-fixed'}),
             match('CVE-2026-1001', 'zlib', '1.2.13'),
         ]}
-        self.image = Image.objects.create(name='registry.example.test/fp:1', grype_data=self.report)
+        self.image = attach_reports(Image.objects.create(name='registry.example.test/fp:1'), grype=self.report)
 
     def _process(self):
         result = process_grype_scan_results.run(str(self.image.uuid))
@@ -227,7 +228,7 @@ class FingerprintSkipTests(TestCase):
         updated['matches'][0]['vulnerability'].update(
             severity='Critical', epss=[{'epss': 0.8}], fix={'state': 'fixed', 'versions': ['3.0.9']})
         self.assertEqual(structural_fingerprint(updated['matches']), fingerprint)
-        Image.objects.filter(pk=self.image.pk).update(grype_data=updated)
+        attach_reports(self.image, grype=updated)
 
         with patch('core.services.grype_processing.apply_grype_matches', wraps=apply_grype_matches) as spy:
             self._process()
@@ -242,7 +243,7 @@ class FingerprintSkipTests(TestCase):
         self._process()
         changed = copy.deepcopy(self.report)
         changed['matches'].append(match('CVE-2026-1002', 'curl', '8.0.0'))
-        Image.objects.filter(pk=self.image.pk).update(grype_data=changed)
+        attach_reports(self.image, grype=changed)
 
         self._process()
 
@@ -264,7 +265,8 @@ class FingerprintSkipTests(TestCase):
             self._process()
         image_updates = [q['sql'] for q in ctx.captured_queries if q['sql'].startswith('UPDATE "core_image"')]
         self.assertTrue(any('"grype_fingerprint"' in sql for sql in image_updates))
-        self.assertFalse(any('"grype_data"' in sql for sql in image_updates))
+        # Only the small result columns are written; the report itself is in storage.
+        self.assertFalse(any('"grype_artifact_id"' in sql for sql in image_updates))
 
 
 class DeadlockRetryTests(TestCase):

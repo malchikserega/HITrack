@@ -156,13 +156,20 @@ class Image(models.Model):
         help_text='Registry credentials used when this image is scanned without a repository tag.',
     )
     repository_tags = models.ManyToManyField(RepositoryTag, related_name='images', blank=True)
-    sbom_data = models.JSONField(null=True, blank=True)
-    grype_data = models.JSONField(null=True, blank=True)
-    # Build time of the Grype vulnerability database behind ``grype_data``.
+    # The stored reports behind the image's current results. The reports
+    # themselves live in storage (core.services.scan_artifacts): kept in this
+    # table, every status save rewrote tens of megabytes per image.
+    sbom_artifact = models.ForeignKey(
+        'ScanArtifact', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    grype_artifact = models.ForeignKey(
+        'ScanArtifact', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    # Build time of the Grype vulnerability database behind the current Grype report.
     # Findings cannot reflect advisories published after it.
     grype_db_built = models.DateTimeField(null=True, blank=True, db_index=True)
-    # Hash of the package/vulnerability/location set last applied from grype_data; lets
-    # re-processing skip unchanged image links and locations.
+    # Hash of the package/vulnerability/location set last applied from the Grype report;
+    # lets re-processing skip unchanged image links and locations.
     grype_fingerprint = models.CharField(max_length=64, null=True, blank=True)
     vulnerability_summary = models.JSONField(null=True, blank=True)
     scan_status = models.CharField(
@@ -240,7 +247,12 @@ class ScanRun(models.Model):
 
 
 class ScanArtifact(models.Model):
-    """Metadata for raw scanner payloads stored outside the operational tables."""
+    """A raw scanner report stored in Django storage (see core.services.scan_artifacts).
+
+    ``checksum`` is the sha256 of the canonical uncompressed JSON, ``size_bytes``
+    the stored (possibly compressed) size. ``created_at`` is refreshed when a
+    scan produces identical content again, so it orders reports by recency.
+    """
     KIND_CHOICES = [('sbom', 'SBOM'), ('grype', 'Grype')]
     uuid = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     image = models.ForeignKey(Image, on_delete=models.CASCADE, related_name='scan_artifacts')

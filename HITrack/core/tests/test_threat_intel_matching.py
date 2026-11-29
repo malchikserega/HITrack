@@ -20,14 +20,15 @@ from core.services.threat_intel_index import alias_pairs, grype_db_built, record
 from core.services.threat_intel_rematch import plan_threat_intel_rematch
 from core.utils.advisory_packages import PackageSpec, osv_affected_versions, parse_advisory_packages
 from core.utils.threat_intel import _refresh_summary_hitrack_presence
+from core.tests.report_storage import TempMediaMixin, attach_reports
 
 UTC = dt_timezone.utc
 
 
 def _image(name, *, tag=None, cluster=None, built=None):
-    image = Image.objects.create(
-        name=name, artifact_reference=name, scan_status='success',
-        sbom_data={'artifacts': [{}]}, grype_data={'matches': []}, grype_db_built=built,
+    image = attach_reports(
+        Image.objects.create(name=name, artifact_reference=name, scan_status='success', grype_db_built=built),
+        sbom={'artifacts': [{}]}, grype={'matches': []},
     )
     if tag:
         image.repository_tags.add(tag)
@@ -55,7 +56,7 @@ def _summary(kev=(), supply_chain=()):
     }
 
 
-class GrypeIndexTests(TestCase):
+class GrypeIndexTests(TempMediaMixin, TestCase):
     def test_aliases_and_db_build_time_come_from_grype_output(self):
         matches = [
             {'vulnerability': {'id': 'GHSA-aaaa-bbbb-cccc'}, 'relatedVulnerabilities': [{'id': 'CVE-2026-1'}]},
@@ -72,12 +73,12 @@ class GrypeIndexTests(TestCase):
         )
 
 
-class BackfillTests(TestCase):
+class BackfillTests(TempMediaMixin, TestCase):
     def test_backfill_reads_aliases_and_db_build_time_from_stored_results(self):
         from core.tasks import backfill_threat_intel_index
 
         Vulnerability.objects.create(vulnerability_id='GHSA-aaaa-bbbb-cccc', severity='HIGH')
-        image = Image.objects.create(name='reg/app:1', scan_status='success', grype_data={
+        image = attach_reports(Image.objects.create(name='reg/app:1', scan_status='success'), grype={
             'descriptor': {'db': {'status': {'built': '2026-04-09T06:44:43Z'}}},
             'matches': [
                 {'vulnerability': {'id': 'GHSA-aaaa-bbbb-cccc', 'description': 'x' * 100},
@@ -85,7 +86,7 @@ class BackfillTests(TestCase):
                 {'vulnerability': {'id': 'CVE-2026-3'}},
             ],
         })
-        Image.objects.create(name='reg/empty:1', scan_status='success', grype_data={'matches': []})
+        attach_reports(Image.objects.create(name='reg/empty:1', scan_status='success'), grype={'matches': []})
 
         result = backfill_threat_intel_index()
 
@@ -95,7 +96,7 @@ class BackfillTests(TestCase):
         self.assertEqual(list(VulnerabilityAlias.objects.values_list('alias', flat=True)), ['CVE-2026-1'])
 
 
-class PresenceMatchingTests(TestCase):
+class PresenceMatchingTests(TempMediaMixin, TestCase):
     def setUp(self):
         chart = Repository.objects.create(name='helm/app', url='https://x/helm/app', repository_type='helm', status=True)
         self.tag = RepositoryTag.objects.create(repository=chart, tag='1.0.0', processing_status='success')
@@ -147,7 +148,7 @@ class PresenceMatchingTests(TestCase):
         self.assertEqual(entry['match_status'], 'not_confirmed')
 
 
-class MaliciousPackageTests(TestCase):
+class MaliciousPackageTests(TempMediaMixin, TestCase):
     def setUp(self):
         chart = Repository.objects.create(name='helm/web', url='https://x/helm/web', repository_type='helm', status=True)
         tag = RepositoryTag.objects.create(repository=chart, tag='2.0.0', processing_status='success')
@@ -187,7 +188,7 @@ class MaliciousPackageTests(TestCase):
         self.assertEqual(entry['match_status'], 'not_confirmed')
 
 
-class AdvisoryPackageParsingTests(TestCase):
+class AdvisoryPackageParsingTests(TempMediaMixin, TestCase):
     def test_labels_from_osv_and_github(self):
         specs = parse_advisory_packages({'ecosystem': 'npm', 'packages': [
             '@scope/pkg', 'npm/@scope/pkg', 'Maven/org.example:lib', 'Root:Debian:13/glibc', 'Debian:12/openssh',
@@ -207,7 +208,7 @@ class AdvisoryPackageParsingTests(TestCase):
         self.assertEqual(osv_affected_versions(record, PackageSpec('npm', 'x')), (set(), True))
 
 
-class RematchPlanTests(TestCase):
+class RematchPlanTests(TempMediaMixin, TestCase):
     def setUp(self):
         chart = Repository.objects.create(name='helm/ai', url='https://x/helm/ai', repository_type='helm', status=True)
         self.tag = RepositoryTag.objects.create(repository=chart, tag='3.0.0', processing_status='success')
@@ -226,6 +227,16 @@ class RematchPlanTests(TestCase):
         return plan_threat_intel_rematch(
             summary, package_lookup=lambda identifier: self.lookup.get(identifier, set()), db_built=db_built,
         )
+
+    def test_images_without_a_stored_sbom_are_not_candidates(self):
+        no_sbom = Image.objects.create(name='reg/litellm:unscanned', artifact_reference='reg/litellm:unscanned',
+                                       scan_status='success')
+        no_sbom.repository_tags.add(self.tag)
+        ComponentVersion.objects.get(component__name='litellm').images.add(no_sbom)
+        summary = _summary(kev=[{'vulnerability_id': 'CVE-2026-40217', 'product': 'LiteLLM', 'date_added': '2026-11-18'}])
+        image_ids, _ = self._plan(summary)
+        self.assertIn(self.stale.pk, image_ids)
+        self.assertNotIn(no_sbom.pk, image_ids)
 
     def test_only_current_images_older_than_the_advisory_are_selected(self):
         summary = _summary(kev=[
@@ -266,7 +277,7 @@ class RematchPlanTests(TestCase):
         self.assertIn(self.fresh.pk, image_ids)
 
 
-class RematchTaskTests(TestCase):
+class RematchTaskTests(TempMediaMixin, TestCase):
     @patch('core.tasks.scan_image_with_grype.apply_async')
     @patch('core.services.threat_intel_rematch.prepare_grype_db', return_value=None)
     def test_task_schedules_grype_rematches(self, _prepare, apply_async):

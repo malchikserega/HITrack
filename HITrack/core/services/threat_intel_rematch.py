@@ -21,7 +21,6 @@ from collections import defaultdict
 from datetime import datetime, time, timedelta, timezone as dt_timezone
 from urllib.parse import unquote
 
-from django.db.models import Q
 from django.utils.dateparse import parse_date, parse_datetime
 
 from core.utils.advisory_packages import find_component_versions_by_names, parse_advisory_packages
@@ -153,7 +152,7 @@ def plan_threat_intel_rematch(summary, *, package_lookup, db_built=None, images=
         return [], [{'target': label, 'images': 0} for label, _, _ in targets]
 
     if images is None:
-        images = current_images().filter(Q(sbom_data__isnull=False) & ~Q(sbom_data={}))
+        images = current_images().filter(sbom_artifact__isnull=False)
     links = ComponentVersion.images.through.objects.filter(
         componentversion_id__in=list(cv_keys),
         image_id__in=images.values('pk'),

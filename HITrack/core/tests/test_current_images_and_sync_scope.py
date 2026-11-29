@@ -8,6 +8,7 @@ from django_celery_beat.models import CrontabSchedule, PeriodicTask
 from core.models import ContainerRegistry, Image, Repository, RepositoryTag
 from core.services.jfrog_discovery import sync_jfrog_registry_repositories
 from core.services.scans import claim_scan, queue_scan
+from core.tests.report_storage import TempMediaMixin, attach_reports
 from core.tasks import (
     _current_image_ids,
     _nightly_selection_policy,
@@ -32,13 +33,13 @@ def _tag(repository, tag, *images):
 
 
 def _image(name, *, sbom=True, digest=None):
-    return Image.objects.create(
-        name=name, digest=digest or f'sha256:{abs(hash(name)):064x}'[:71],
-        scan_status='success', sbom_data=SBOM if sbom else None,
+    image = Image.objects.create(
+        name=name, digest=digest or f'sha256:{abs(hash(name)):064x}'[:71], scan_status='success',
     )
+    return attach_reports(image, sbom=SBOM) if sbom else image
 
 
-class CurrentImageSelectionTests(TestCase):
+class CurrentImageSelectionTests(TempMediaMixin, TestCase):
     def setUp(self):
         self.chart = _chart('helm-stable/auth-service')
         self.old_line = _image('registry.example/auth:5.4.60')

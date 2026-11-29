@@ -7,6 +7,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient
 
 from core.models import Image, Repository, RepositoryTag
+from core.tests.report_storage import TempMediaMixin, attach_reports
 
 
 @override_settings(CACHES={
@@ -14,7 +15,7 @@ from core.models import Image, Repository, RepositoryTag
         'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
     },
 })
-class RepositoryTagProcessEndpointTests(TestCase):
+class RepositoryTagProcessEndpointTests(TempMediaMixin, TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username='operator', password='test-password')
         self.user.is_staff = True
@@ -98,10 +99,19 @@ class RepositoryTagProcessEndpointTests(TestCase):
         self.assertEqual(image.scan_status, 'pending')
 
     @patch('core.tasks.scan_image_with_grype.delay')
+    def test_grype_rescan_needs_a_stored_sbom(self, delay):
+        image = Image.objects.create(name='registry.example.com/example/service:2.0.0')
+
+        response = self.client.post(reverse('image-rescan-grype', args=[image.uuid]), format='json')
+
+        self.assertEqual(response.status_code, 400)
+        delay.assert_not_called()
+
+    @patch('core.tasks.scan_image_with_grype.delay')
     def test_grype_rescan_reports_background_task_as_scheduled(self, delay):
-        image = Image.objects.create(
-            name='registry.example.com/example/service:1.0.0',
-            sbom_data={'artifacts': []},
+        image = attach_reports(
+            Image.objects.create(name='registry.example.com/example/service:1.0.0'),
+            sbom={'artifacts': []},
         )
         delay.return_value = SimpleNamespace(id='grype-task-id')
 

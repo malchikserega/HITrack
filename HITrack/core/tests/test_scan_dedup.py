@@ -12,6 +12,8 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from core.models import Image, Repository, RepositoryTag, ScanRun
+from core.services.scan_artifacts import load_image_report
+from core.tests.report_storage import TempMediaMixin, attach_reports
 from core.services.scans import (
     CLAIMED,
     WAITING,
@@ -35,14 +37,13 @@ def _busybox(tag, **fields):
 
 def _scanned(image):
     Image.objects.filter(pk=image.pk).update(
-        scan_status='success', sbom_data=SBOM, grype_data=GRYPE,
-        vulnerability_summary={'critical': 0, 'high': 0},
+        scan_status='success', vulnerability_summary={'critical': 0, 'high': 0},
     )
     image.refresh_from_db()
-    return image
+    return attach_reports(image, sbom=SBOM, grype=GRYPE)
 
 
-class JoinOrClaimTests(TestCase):
+class JoinOrClaimTests(TempMediaMixin, TestCase):
     def test_second_image_with_same_digest_waits_on_the_live_run(self):
         first, second = _busybox('21.31.0.16'), _busybox('21.30.0.43')
 
@@ -93,7 +94,7 @@ class JoinOrClaimTests(TestCase):
         self.assertTrue(image_scan_is_active(subject))
 
 
-class FinishScanRunTests(TestCase):
+class FinishScanRunTests(TempMediaMixin, TestCase):
     def setUp(self):
         repository = Repository.objects.create(name='helm/branding', url='helm/branding', repository_type='helm')
         self.tag = RepositoryTag.objects.create(repository=repository, tag='21.30.43', processing_status='in_process')
@@ -114,8 +115,11 @@ class FinishScanRunTests(TestCase):
         self.tag.refresh_from_db()
         self.run.refresh_from_db()
         self.assertEqual(self.waiter.scan_status, 'success')
-        self.assertEqual(self.waiter.grype_data, GRYPE)
-        self.assertEqual(self.waiter.sbom_data, SBOM)
+        self.assertEqual(load_image_report(self.waiter, 'grype'), GRYPE)
+        self.assertEqual(load_image_report(self.waiter, 'sbom'), SBOM)
+        # The waiter owns a copy: removing the source's reports must not affect it.
+        self.assertNotEqual(self.waiter.grype_artifact_id, self.subject.grype_artifact_id)
+        self.assertEqual(self.waiter.grype_artifact.image_id, self.waiter.pk)
         self.assertEqual(self.tag.processing_status, 'success')
         self.assertEqual(self.run.status, 'success')
         self.assertFalse(self.run.waiting_images.exists())
@@ -143,7 +147,7 @@ class FinishScanRunTests(TestCase):
         self.assertFalse(ScanRun.objects.get(pk=self.run.pk).waiting_images.exists())
 
 
-class GenerateTaskDedupTests(TestCase):
+class GenerateTaskDedupTests(TempMediaMixin, TestCase):
     def test_task_waits_instead_of_scanning_identical_live_content(self):
         from core.tasks import generate_sbom_and_create_components
 
@@ -171,10 +175,10 @@ class GenerateTaskDedupTests(TestCase):
         self.assertEqual(result['source_image_uuid'], str(source.uuid))
         newcomer.refresh_from_db()
         self.assertEqual(newcomer.scan_status, 'success')
-        self.assertEqual(newcomer.grype_data, GRYPE)
+        self.assertEqual(load_image_report(newcomer, 'grype'), GRYPE)
 
 
-class ReuseWindowTests(TestCase):
+class ReuseWindowTests(TempMediaMixin, TestCase):
     def setUp(self):
         self.source = _scanned(_busybox('21.31.0.16'))
         self.run, _ = join_or_claim_scan(self.source)

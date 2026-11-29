@@ -70,7 +70,7 @@ class ImageAdmin(admin.ModelAdmin):
     search_fields = ('name', 'digest')
     list_filter = ('scan_status',)
     filter_horizontal = ('repository_tags',)
-    raw_id_fields = ('container_registry',)
+    raw_id_fields = ('container_registry', 'sbom_artifact', 'grype_artifact')
 
 
 @admin.register(ScanRun)

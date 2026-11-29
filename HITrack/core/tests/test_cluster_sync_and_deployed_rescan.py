@@ -16,18 +16,17 @@ from core.models import (
     RepositoryTagRelease,
 )
 from core.tasks import rescan_current_images
+from core.tests.report_storage import TempMediaMixin, attach_reports
 
 SBOM = {'artifacts': []}
 
 
 def _scanned(name):
-    return Image.objects.create(
-        name=name, artifact_reference=name, scan_status='success',
-        sbom_data=SBOM, grype_data={'matches': []},
-    )
+    image = Image.objects.create(name=name, artifact_reference=name, scan_status='success')
+    return attach_reports(image, sbom=SBOM, grype={'matches': []})
 
 
-class ClusterSyncImagesTests(APITestCase):
+class ClusterSyncImagesTests(TempMediaMixin, APITestCase):
     def setUp(self):
         operator = get_user_model().objects.create_user(username='feeder', password='test-password')
         operator.groups.add(Group.objects.create(name='operator'))
@@ -82,7 +81,7 @@ class ClusterSyncImagesTests(APITestCase):
         delay.assert_not_called()
 
 
-class DeployedImagesRescanTests(TestCase):
+class DeployedImagesRescanTests(TempMediaMixin, TestCase):
     def setUp(self):
         chart = Repository.objects.create(
             name='helm/app', url='https://x/helm/app', repository_type='helm', status=True,

@@ -67,7 +67,20 @@ def _is_image_available_locally(image_ref: str) -> bool:
     return result.returncode == 0
 
 
-def _apply_image_lineage_fields(image, component_version_purls=None):
+# Default for report arguments: load the image's current report from storage.
+# None means "no report".
+_LOAD_REPORT = object()
+
+
+def _load_report_if_needed(image, kind, payload):
+    if payload is not _LOAD_REPORT:
+        return payload
+    from .services.scan_artifacts import load_image_report
+
+    return load_image_report(image, kind)
+
+
+def _apply_image_lineage_fields(image, component_version_purls=None, sbom_data=_LOAD_REPORT):
     from .utils.lineage import derive_image_lineage, image_lineage_to_update_fields
 
     if component_version_purls is None:
@@ -76,7 +89,7 @@ def _apply_image_lineage_fields(image, component_version_purls=None):
         ).values_list('purl', flat=True)
 
     lineage = derive_image_lineage(
-        sbom_data=image.sbom_data,
+        sbom_data=_load_report_if_needed(image, 'sbom', sbom_data),
         component_version_purls=component_version_purls,
     )
     desired_fields = image_lineage_to_update_fields(lineage)
@@ -128,11 +141,11 @@ def _copy_image_lineage_fields(source_image, target_image):
     return update_fields
 
 
-def _apply_image_os_eol_fields(image, grype_data=None):
+def _apply_image_os_eol_fields(image, grype_data=_LOAD_REPORT):
     from .utils.os_eol import derive_image_os_eol_status, image_os_eol_to_update_fields
 
     image_os_eol = derive_image_os_eol_status(
-        grype_data=grype_data if grype_data is not None else image.grype_data,
+        grype_data=_load_report_if_needed(image, 'grype', grype_data),
         os_distro_name=image.os_distro_name,
         lineage_label=image.lineage_label,
     )
@@ -185,11 +198,11 @@ def _copy_image_os_eol_fields(source_image, target_image):
     return update_fields
 
 
-def _upsert_image_component_version_contexts(image, sbom_data=None):
+def _upsert_image_component_version_contexts(image, sbom_data=_LOAD_REPORT):
     from .models import ComponentVersion, ImageComponentVersionContext
     from .utils.sbom_context import build_image_component_context_map
 
-    current_sbom_data = sbom_data if sbom_data is not None else image.sbom_data
+    current_sbom_data = _load_report_if_needed(image, 'sbom', sbom_data)
     if not current_sbom_data:
         return {
             'contexts_created': 0,
@@ -1329,8 +1342,8 @@ def _reconcile_helm_tag_images(repo_tag, keep_image_ids):
         removed_count += 1
         if (
             not image.repository_tags.exclude(pk=repo_tag.pk).exists()
-            and image.sbom_data is None
-            and image.grype_data is None
+            and image.sbom_artifact_id is None
+            and image.grype_artifact_id is None
             and not image.component_versions.exists()
             and not image.component_locations.exists()
         ):
@@ -1344,15 +1357,11 @@ def _reconcile_helm_tag_images(repo_tag, keep_image_ids):
 
 
 def _has_completed_image_scan(image):
-    return (
-        image.scan_status == 'success' and
-        image.sbom_data is not None and
-        image.grype_data is not None
-    )
+    return image.scan_status == 'success' and _has_completed_image_payload(image)
 
 
 def _has_completed_image_payload(image):
-    return image.sbom_data is not None and image.grype_data is not None
+    return image.sbom_artifact_id is not None and image.grype_artifact_id is not None
 
 
 def _image_identity_lock_key(name, digest):
@@ -1398,8 +1407,8 @@ def _pick_preferred_image(images):
         images,
         key=lambda image: (
             status_rank.get(image.scan_status, 99),
-            0 if image.grype_data is not None else 1,
-            0 if image.sbom_data is not None else 1,
+            0 if image.grype_artifact_id is not None else 1,
+            0 if image.sbom_artifact_id is not None else 1,
             0 if image.digest else 1,
             image.created_at,
             str(image.pk),
@@ -1471,6 +1480,7 @@ def _copy_scan_results_to_images(image, duplicate_images):
     scan, and for reuse of a fresh result. Returns the affected tag ids.
     """
     from .models import ComponentLocation
+    from .services.scan_artifacts import copy_image_report, pointer_field
 
     source_component_versions = list(image.component_versions.values_list('pk', flat=True))
     source_locations = list(
@@ -1505,12 +1515,12 @@ def _copy_scan_results_to_images(image, duplicate_images):
         if duplicate.digest != image.digest:
             duplicate.digest = image.digest
             update_fields.append('digest')
-        if duplicate.sbom_data != image.sbom_data:
-            duplicate.sbom_data = image.sbom_data
-            update_fields.append('sbom_data')
-        if duplicate.grype_data != image.grype_data:
-            duplicate.grype_data = image.grype_data
-            update_fields.append('grype_data')
+        for kind in ('sbom', 'grype'):
+            field = pointer_field(kind)
+            previous_id = getattr(duplicate, f'{field}_id')
+            copy_image_report(image, duplicate, kind)
+            if getattr(duplicate, f'{field}_id') != previous_id:
+                update_fields.append(field)
         if duplicate.grype_db_built != image.grype_db_built:
             duplicate.grype_db_built = image.grype_db_built
             update_fields.append('grype_db_built')
@@ -1646,6 +1656,8 @@ def _merge_component_context_into_image(source_context, target_image):
 
 
 def _merge_duplicate_image_group(images, normalized_digest):
+    from .services.scan_artifacts import copy_image_report
+
     if len(images) <= 1:
         return None
 
@@ -1709,12 +1721,14 @@ def _merge_duplicate_image_group(images, normalized_digest):
         if not primary.artifact_reference and duplicate.artifact_reference:
             primary.artifact_reference = duplicate.artifact_reference
             update_fields.append('artifact_reference')
-        if primary.sbom_data is None and duplicate.sbom_data is not None:
-            primary.sbom_data = duplicate.sbom_data
-            update_fields.append('sbom_data')
-        if primary.grype_data is None and duplicate.grype_data is not None:
-            primary.grype_data = duplicate.grype_data
-            update_fields.append('grype_data')
+        # The duplicate (and its stored reports) is deleted below, so the
+        # primary takes its own copy of any report it lacks.
+        if primary.sbom_artifact_id is None and duplicate.sbom_artifact_id is not None:
+            copy_image_report(duplicate, primary, 'sbom')
+            update_fields.append('sbom_artifact')
+        if primary.grype_artifact_id is None and duplicate.grype_artifact_id is not None:
+            copy_image_report(duplicate, primary, 'grype')
+            update_fields.append('grype_artifact')
             primary.grype_db_built = duplicate.grype_db_built
             update_fields.append('grype_db_built')
         if primary.vulnerability_summary is None and duplicate.vulnerability_summary is not None:
@@ -1878,6 +1892,17 @@ def _sync_repository_scan_statuses(repository_ids):
 def _image_art_type(image):
     repo_tag = image.repository_tags.select_related('repository').first()
     return repo_tag.repository.repository_type if repo_tag else 'docker'
+
+
+def _prune_image_artifacts_quietly(image_id):
+    """Drop superseded stored reports of one image; never fails the calling scan."""
+    from .services.scan_artifacts import prune_image_artifacts
+
+    try:
+        return prune_image_artifacts(image_id)
+    except Exception as exc:
+        logger.warning("Could not prune stored reports of image %s: %s", image_id, exc)
+        return 0
 
 
 def _finish_scan_run(scan_run_uuid, *, error='', source_image=None):
@@ -2061,13 +2086,13 @@ def generate_sbom_and_create_components(
 
         # Update status to in_process
         image.scan_status = 'in_process'
-        image.save()
+        image.save(update_fields=['scan_status', 'updated_at'])
         
         image_ref = _select_sbom_pull_reference(image, art_type=art_type)
         if not is_safe_image_ref(image_ref):
             logger.error(f"Unsafe image_ref: {image_ref}")
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             raise ValueError("Unsafe image reference")
 
         # Resolve registry metadata without performing network authentication.
@@ -2118,7 +2143,7 @@ def generate_sbom_and_create_components(
                         else:
                             logger.error(f"Failed to login to registry {registry_host}: {stderr}")
                             image.scan_status = 'error'
-                            image.save()
+                            image.save(update_fields=['scan_status', 'updated_at'])
                             raise
 
                     logger.info(f"Retrying pull for {image_ref}")
@@ -2128,12 +2153,12 @@ def generate_sbom_and_create_components(
                     except subprocess.CalledProcessError:
                         logger.error(f"Failed to pull image {image_ref} even after login attempt")
                         image.scan_status = 'error'
-                        image.save()
+                        image.save(update_fields=['scan_status', 'updated_at'])
                         raise
                 else:
                     logger.error(f"Failed to pull image {image_ref} and no registry credentials available")
                     image.scan_status = 'error'
-                    image.save()
+                    image.save(update_fields=['scan_status', 'updated_at'])
                     raise
 
         # Get image SHA if not already set
@@ -2150,7 +2175,7 @@ def generate_sbom_and_create_components(
                 repo_digests = inspect_data[0].get('RepoDigests', [])
                 if repo_digests:
                     image.digest = repo_digests[0].split('@')[1]
-                    image.save()
+                    image.save(update_fields=['digest', 'updated_at'])
                     logger.info(f"Set image SHA to {image.digest}")
 
         # Generate SBOM
@@ -2166,25 +2191,23 @@ def generate_sbom_and_create_components(
                 text=True
             )
 
-            # Read and save SBOM data
             with open(temp_file_path, 'r') as f:
-                image.sbom_data = json.load(f)
-            # Keep an immutable raw copy through Django storage. Existing JSON fields
-            # remain a backwards-compatible read cache during the migration period.
-            from .services.scans import store_raw_artifact
-            store_raw_artifact(image, 'sbom', image.sbom_data, scan_run=scan_run)
+                sbom_data = json.load(f)
+            from .services.scan_artifacts import store_image_report
+            store_image_report(image, 'sbom', sbom_data, scan_run=scan_run)
             # Reset stale Grype data so the follow-up vulnerability scan is always rerun.
-            image.grype_data = None
+            image.grype_artifact = None
             image.grype_db_built = None
             image.grype_fingerprint = None
             image.vulnerability_summary = None
             image.scan_status = 'in_process'
-            lineage_update_fields = _apply_image_lineage_fields(image)
+            lineage_update_fields = _apply_image_lineage_fields(image, sbom_data=sbom_data)
             eol_update_fields = _apply_image_os_eol_fields(image, grype_data=None)
+            del sbom_data
             image.save(
                 update_fields=[
-                    'sbom_data',
-                    'grype_data',
+                    'sbom_artifact',
+                    'grype_artifact',
                     'grype_db_built',
                     'grype_fingerprint',
                     'vulnerability_summary',
@@ -2250,7 +2273,7 @@ def generate_sbom_and_create_components(
         try:
             image = Image.objects.get(uuid=image_uuid)
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             _sync_repository_tag_processing_statuses(
                 list(image.repository_tags.values_list('pk', flat=True))
             )
@@ -2751,8 +2774,10 @@ def parse_sbom_and_create_components(image_uuid: str, scan_run_uuid: str | None 
             'component_versions__vulnerabilities'
         ).get(uuid=image_uuid)
         logger.info(f"Found image: {image.name} (digest: {image.digest})")
-        
-        if not image.sbom_data:
+
+        from .services.scan_artifacts import load_image_report
+        sbom_data = load_image_report(image, 'sbom')
+        if not sbom_data:
             logger.warning(f"No SBOM data found for image {image_uuid}")
             image.scan_status = 'error'
             image.save(update_fields=['scan_status', 'updated_at'])
@@ -2790,7 +2815,7 @@ def parse_sbom_and_create_components(image_uuid: str, scan_run_uuid: str | None 
         components_created = 0
         versions_created = 0
         components_updated = 0
-        artifacts = image.sbom_data.get('artifacts', [])
+        artifacts = sbom_data.get('artifacts', [])
         total_artifacts = len(artifacts)
 
         logger.info(f"Found {total_artifacts} artifacts in SBOM")
@@ -2980,6 +3005,7 @@ def parse_sbom_and_create_components(image_uuid: str, scan_run_uuid: str | None 
                         for data in component_data.values()
                         for version_data in data['versions'].values()
                     ],
+                    sbom_data=sbom_data,
                 )
                 if lineage_update_fields:
                     image.save(update_fields=lineage_update_fields + ['updated_at'])
@@ -2987,7 +3013,8 @@ def parse_sbom_and_create_components(image_uuid: str, scan_run_uuid: str | None 
             batch_time = time.time() - batch_start_time
             logger.info(f"Completed batch {current_batch}/{total_batches} in {batch_time:.2f} seconds")
 
-        context_summary = _upsert_image_component_version_contexts(image)
+        context_summary = _upsert_image_component_version_contexts(image, sbom_data=sbom_data)
+        del sbom_data, artifacts
         logger.info(
             "Updated image component contexts for %s: created=%s updated=%s deleted=%s",
             image_uuid,
@@ -3197,9 +3224,9 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None
     Process Grype scan results for an image and update the database with vulnerability information.
     Optimized for bulk operations and safe parallel execution.
 
-    ``scan_results`` may be omitted, in which case the Grype report already stored on
-    ``Image.grype_data`` is used. Callers should omit it: Grype reports run to tens of
-    megabytes and must not travel through the broker.
+    ``scan_results`` may be omitted, in which case the image's current stored Grype
+    report is loaded (core.services.scan_artifacts). Callers should omit it: Grype
+    reports run to tens of megabytes and must not travel through the broker.
     """
     from .models import Image, Component, ComponentVersion, Vulnerability, ComponentVersionVulnerability, VulnerabilityDetails, ComponentLocation
     from .services.purl import component_identity
@@ -3216,7 +3243,8 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None
         image = Image.objects.get(uuid=image_uuid)
         results_passed = scan_results is not None
         if not results_passed:
-            scan_results = image.grype_data
+            from .services.scan_artifacts import load_image_report
+            scan_results = load_image_report(image, 'grype')
         if not scan_results:
             raise ValueError(f"No Grype results stored for image {image_uuid}")
         matches = scan_results.get('matches', [])
@@ -3250,16 +3278,17 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None
         ]
         if results_passed:
             # The report came with the call; when loaded from the image it is already stored.
-            image.grype_data = scan_results
-            update_fields.append('grype_data')
+            from .models import ScanRun
+            from .services.scan_artifacts import store_image_report
+            scan_run = ScanRun.objects.filter(pk=scan_run_uuid).first() if scan_run_uuid else None
+            store_image_report(image, 'grype', scan_results, scan_run=scan_run)
+            update_fields.append('grype_artifact')
         image.save(update_fields=update_fields)
         if scan_run_uuid:
-            from .services.scans import store_raw_artifact
-            from .models import ScanRun
-            store_raw_artifact(image, 'grype', scan_results, scan_run=ScanRun.objects.get(pk=scan_run_uuid))
             _finish_scan_run(scan_run_uuid, source_image=image)
         related_tag_ids = _propagate_image_completion_to_equivalent_images(image)
         _sync_repository_tag_processing_statuses(related_tag_ids)
+        _prune_image_artifacts_quietly(image.pk)
         logger.info(f"Successfully processed Grype scan results for image {image_uuid}")
         logger.info(f"Total matches processed: {len(matches)}")
         # Calculate summary statistics
@@ -3303,7 +3332,7 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None
         try:
             image = Image.objects.get(uuid=image_uuid)
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             _sync_repository_tag_processing_statuses(
                 list(image.repository_tags.values_list('pk', flat=True))
             )
@@ -3342,15 +3371,16 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
         
         # Allow the normal Syft -> Parse SBOM -> Grype pipeline to continue while the image
         # is already marked in_process; only skip if another Grype run has already produced data.
-        if image.scan_status == 'in_process' and image.grype_data:
+        if image.scan_status == 'in_process' and image.grype_artifact_id:
             logger.warning(f"Image {image_uuid} is already being scanned")
             return {"status": "skipped", "reason": "already in process"}
 
-        # Check if we have SBOM data
-        if not image.sbom_data:
+        from .services.scan_artifacts import current_report_artifact, store_image_report, write_artifact_to_path
+        sbom_artifact = current_report_artifact(image, 'sbom')
+        if sbom_artifact is None:
             logger.error(f"No SBOM data found for image {image_uuid}")
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             _sync_repository_tag_processing_statuses(
                 list(image.repository_tags.values_list('pk', flat=True))
             )
@@ -3359,9 +3389,8 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
                 "error": "No SBOM data found"
             }
 
-        # Update status to in_process
         image.scan_status = 'in_process'
-        image.save()
+        image.save(update_fields=['scan_status', 'updated_at'])
 
         # Create temporary files for SBOM and Grype results
         with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as sbom_file, \
@@ -3370,9 +3399,8 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
             grype_file_path = grype_file.name
 
         try:
-            # Save SBOM data to temporary file
-            with open(sbom_file_path, 'w') as f:
-                json.dump(image.sbom_data, f)
+            # Streamed from storage: the SBOM is not parsed here.
+            write_artifact_to_path(sbom_artifact, sbom_file_path)
 
             # Run Grype scan on SBOM file
             logger.info(f"Running Grype scan on SBOM for image {image_uuid}")
@@ -3389,15 +3417,18 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
 
             # Save Grype results to image (but don't set status to success yet)
             # Status will be set to 'success' in process_grype_scan_results after vulnerabilities are processed
+            from .models import ScanRun
             from .utils.image_vulnerability_summary import build_grype_vulnerability_summary
-            image.grype_data = grype_results
+            scan_run = ScanRun.objects.filter(pk=scan_run_uuid).first() if scan_run_uuid else None
+            store_image_report(image, 'grype', grype_results, scan_run=scan_run)
             image.vulnerability_summary = build_grype_vulnerability_summary(grype_results)
+            del grype_results
             image.scan_status = 'in_process'  # Keep as in_process until vulnerabilities are processed
-            image.save()
+            image.save(update_fields=['grype_artifact', 'vulnerability_summary', 'scan_status', 'updated_at'])
             logger.info(f"Saved Grype results for image {image_uuid}")
 
             # Process Grype results (this will set status to 'success' when done)
-            # Pass only the UUID: the report is already stored on the image, and a
+            # Pass only the UUID: the report is already in storage, and a
             # multi-megabyte broker message per scan exhausts Redis during bulk rescans.
             process_grype_scan_results.delay(str(image_uuid), None, scan_run_uuid)
             
@@ -3430,7 +3461,7 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
         try:
             image = Image.objects.get(uuid=image_uuid)
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             _sync_repository_tag_processing_statuses(
                 list(image.repository_tags.values_list('pk', flat=True))
             )
@@ -3466,8 +3497,7 @@ def rescan_all_images_with_sbom():
         # Stale pending/in_process images (lost broker message) are included.
         from .services.scans import live_active_images
         images_with_sbom = Image.objects.filter(
-            Q(sbom_data__isnull=False) &
-            ~Q(sbom_data={})
+            Q(sbom_artifact__isnull=False)
         )
         images = images_with_sbom.exclude(
             uuid__in=live_active_images(images_with_sbom).values('uuid')
@@ -3643,7 +3673,7 @@ def rescan_current_images(max_images: int | None = None, include_deployed: bool 
     if include_deployed:
         scope |= _deployed_image_ids()
     candidates = Image.objects.filter(uuid__in=scope).filter(
-        Q(sbom_data__isnull=False) & ~Q(sbom_data={})
+        Q(sbom_artifact__isnull=False)
     )
     images = candidates.exclude(
         uuid__in=live_active_images(candidates).values('uuid')
@@ -3675,56 +3705,33 @@ def rescan_current_images(max_images: int | None = None, include_deployed: bool 
     }
 
 
-# [[match vulnerability id, [related ids]], ...] for matches that have related IDs.
-_GRYPE_RELATED_IDS_SQL = """
-    SELECT jsonb_agg(jsonb_build_array(
-        m->'vulnerability'->>'id',
-        jsonb_path_query_array(m->'relatedVulnerabilities', '$[*].id')
-    ))
-    FROM jsonb_array_elements(
-        CASE WHEN jsonb_typeof("core_image"."grype_data"->'matches') = 'array'
-             THEN "core_image"."grype_data"->'matches' ELSE '[]'::jsonb END
-    ) AS m
-    WHERE jsonb_typeof(m->'relatedVulnerabilities') = 'array'
-      AND jsonb_array_length(m->'relatedVulnerabilities') > 0
-"""
-
-
 @celery_app.task(name="Backfill Threat Intel Index", time_limit=4 * 3600, soft_time_limit=4 * 3600 - 300)
 def backfill_threat_intel_index(only_missing: bool = True, chunk_size: int = 50):
-    """Fill vulnerability aliases and Grype DB build times from stored Grype results.
+    """Fill vulnerability aliases and Grype DB build times from stored Grype reports.
 
-    New scans record both; this covers results stored before they existed.
-    Only the descriptor and the match IDs are read (via KeyTransform), in
-    primary-key batches, so large Grype documents never reach Python.
+    New scans record both; this covers reports stored before they existed.
+    Reports are read from storage one image at a time; ``chunk_size`` only
+    bounds how many image ids are fetched per query.
     """
-    from django.db.models import JSONField
-    from django.db.models.expressions import RawSQL
-    from django.db.models.fields.json import KeyTransform
     from .models import Image
+    from .services.scan_artifacts import load_image_report
     from .services.threat_intel_index import grype_db_built, record_vulnerability_aliases
 
-    images = Image.objects.filter(grype_data__isnull=False)
+    images = Image.objects.filter(grype_artifact__isnull=False)
     if only_missing:
         images = images.filter(grype_db_built__isnull=True)
-    image_ids = list(images.values_list('pk', flat=True))
     processed = aliases = 0
-    for start in range(0, len(image_ids), chunk_size):
-        rows = Image.objects.filter(pk__in=image_ids[start:start + chunk_size]).annotate(
-            descriptor=KeyTransform('descriptor', 'grype_data'),
-            related=RawSQL(_GRYPE_RELATED_IDS_SQL, [], output_field=JSONField()),
-        ).values_list('pk', 'descriptor', 'related')
-        for pk, descriptor, related in rows:
-            matches = [
-                {'vulnerability': {'id': vulnerability_id},
-                 'relatedVulnerabilities': [{'id': alias} for alias in alias_ids or []]}
-                for vulnerability_id, alias_ids in related or []
-            ]
-            aliases += record_vulnerability_aliases(matches)
-            built = grype_db_built({'descriptor': descriptor})
-            if built:
-                Image.objects.filter(pk=pk).update(grype_db_built=built)
-            processed += 1
+    for image in images.only('pk', 'grype_artifact').order_by('pk').iterator(chunk_size=max(int(chunk_size), 1)):
+        report = load_image_report(image, 'grype')
+        if not isinstance(report, dict):
+            continue
+        matches = report.get('matches')
+        aliases += record_vulnerability_aliases(matches if isinstance(matches, list) else [])
+        built = grype_db_built(report)
+        del report, matches
+        if built:
+            Image.objects.filter(pk=image.pk).update(grype_db_built=built)
+        processed += 1
     logger.info('Backfill Threat Intel Index: %s images, %s alias pairs offered', processed, aliases)
     return {
         'status': 'success',
@@ -3755,7 +3762,7 @@ def rematch_images_for_threat_intel(max_images: int | None = None, dry_run: bool
 
     db_built = prepare_grype_db()
     summary = get_dashboard_weekly_threat_intel(limit=None)
-    candidates = current_images().filter(Q(sbom_data__isnull=False) & ~Q(sbom_data={}))
+    candidates = current_images().filter(Q(sbom_artifact__isnull=False))
     candidates = candidates.exclude(uuid__in=live_active_images(candidates).values('uuid'))
     image_ids, per_target = plan_threat_intel_rematch(
         summary,
@@ -3811,8 +3818,7 @@ def monitor_mass_rescan_progress():
     try:
         # Get stats on images with SBOM
         images_with_sbom = Image.objects.filter(
-            Q(sbom_data__isnull=False) & 
-            ~Q(sbom_data={})
+            Q(sbom_artifact__isnull=False)
         )
         
         total_count = images_with_sbom.count()
@@ -5115,6 +5121,7 @@ def backfill_image_lineage_fields(batch_size: int = 200):
         for image in images:
             summary['total_images_seen'] += 1
             purls = [component_version.purl for component_version in image.component_versions.all()]
+            # Loads this image's SBOM from storage; it is released before the next image.
             update_fields = _apply_image_lineage_fields(image, component_version_purls=purls)
 
             if image.lineage_source == 'sbom_distro':
@@ -5174,6 +5181,7 @@ def backfill_image_lineage_fields(batch_size: int = 200):
 def backfill_image_sbom_security_metadata(batch_size: int = 100):
     from django.db.models import Prefetch
     from .models import ComponentVersion, Image
+    from .services.scan_artifacts import load_image_report
 
     component_versions_prefetch = Prefetch(
         'component_versions',
@@ -5209,10 +5217,13 @@ def backfill_image_sbom_security_metadata(batch_size: int = 100):
         for image in images:
             summary['total_images_seen'] += 1
 
+            # Reports are loaded per image so a batch never holds more than one SBOM.
+            sbom_data = load_image_report(image, 'sbom')
             update_fields = []
             update_fields.extend(_apply_image_lineage_fields(
                 image,
                 component_version_purls=[component_version.purl for component_version in image.component_versions.all()],
+                sbom_data=sbom_data,
             ))
             update_fields.extend(_apply_image_os_eol_fields(image))
 
@@ -5227,7 +5238,8 @@ def backfill_image_sbom_security_metadata(batch_size: int = 100):
                 image.updated_at = now
                 images_to_update.append(image)
 
-            context_summary = _upsert_image_component_version_contexts(image)
+            context_summary = _upsert_image_component_version_contexts(image, sbom_data=sbom_data)
+            del sbom_data
             summary['contexts_created'] += context_summary['contexts_created']
             summary['contexts_updated'] += context_summary['contexts_updated']
             summary['contexts_deleted'] += context_summary['contexts_deleted']
@@ -6480,7 +6492,7 @@ def performance_monitor():
             'total_components': Component.objects.count(),
             'total_vulnerabilities': Vulnerability.objects.count(),
             'total_repositories': Repository.objects.count(),
-            'images_with_sbom': Image.objects.filter(sbom_data__isnull=False).exclude(sbom_data={}).count(),
+            'images_with_sbom': Image.objects.filter(sbom_artifact__isnull=False).count(),
             'images_scanned': Image.objects.filter(scan_status='success').count(),
             'images_in_process': Image.objects.filter(scan_status='in_process').count(),
             'images_with_errors': Image.objects.filter(scan_status='error').count(),
@@ -6590,12 +6602,16 @@ def recalculate_vulnerability_fix_availability():
     cvvs_updated = 0
 
     try:
-        images_qs = Image.objects.filter(grype_data__isnull=False).only('pk', 'uuid', 'grype_data')
+        from .services.scan_artifacts import load_image_report
+
+        images_qs = Image.objects.filter(grype_artifact__isnull=False).only('pk', 'uuid', 'grype_artifact')
         total_images = images_qs.count()
 
+        # One report in memory at a time: each is loaded from storage per image.
         for image in images_qs.iterator(chunk_size=50):
             images_processed += 1
-            grype_data = image.grype_data if isinstance(image.grype_data, dict) else {}
+            grype_data = load_image_report(image, 'grype')
+            grype_data = grype_data if isinstance(grype_data, dict) else {}
             matches = grype_data.get('matches', [])
             if not isinstance(matches, list) or not matches:
                 images_without_grype_matches += 1
@@ -6753,6 +6769,28 @@ def collect_weekly_threat_intel_snapshot(retention_days: int = 90, limit: int | 
         },
         "processing_time": processing_time,
         "timestamp": timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Prune Scan Artifacts", time_limit=3600, soft_time_limit=3300)
+def prune_scan_artifacts(keep: int | None = None):
+    """Delete superseded stored scanner reports (files and rows).
+
+    Keeps the newest ``keep`` (default ``SCAN_ARTIFACT_RETENTION``) per image
+    and kind, plus whatever each image's current results came from.
+    """
+    from .services.scan_artifacts import prune_superseded_artifacts
+
+    summary = prune_superseded_artifacts(keep=keep)
+    logger.info(
+        "Prune Scan Artifacts: %s artifacts deleted across %s images",
+        summary['artifacts_deleted'], summary['images_checked'],
+    )
+    return {
+        'status': 'success',
+        'task_name': 'Prune Scan Artifacts',
+        **summary,
+        'timestamp': timezone.now().isoformat(),
     }
 
 
