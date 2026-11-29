@@ -128,6 +128,25 @@ class PresenceMatchingTests(TestCase):
         self.assertEqual(kev['currently_present_count'], 1)
 
 
+    def test_distro_advisory_id_matches_its_wrapped_cve(self):
+        self._vulnerable('CVE-2026-129975', _image('reg/mail:1', tag=self.tag))
+        entry = _refresh_summary_hitrack_presence(_summary(supply_chain=[{
+            'advisory_id': 'ALPINE-CVE-2026-129975', 'osv_id': 'ALPINE-CVE-2026-129975', 'type': 'reviewed',
+            'ecosystem': 'Alpine', 'packages': ['Alpine:v3.24/gpgme'], 'aliases': ['ALPINE-CVE-2026-129975'],
+        }]))['supply_chain_this_week']['entries'][0]
+        self.assertEqual(entry['match_status'], 'confirmed_present')
+        self.assertEqual(entry['matched_by'], 'CVE in advisory ID')
+
+    def test_vendor_rebuild_advisory_is_not_matched_by_its_upstream_cve(self):
+        self._vulnerable('CVE-2026-71200', _image('reg/kdc:1', tag=self.tag))
+        entry = _refresh_summary_hitrack_presence(_summary(supply_chain=[{
+            'advisory_id': 'ROOT-OS-DEBIAN-12-CVE-2026-71200', 'osv_id': 'ROOT-OS-DEBIAN-12-CVE-2026-71200',
+            'type': 'reviewed', 'ecosystem': 'Root', 'packages': ['Root:Debian:12/krb5'],
+            'aliases': ['ROOT-OS-DEBIAN-12-CVE-2026-71200'],
+        }]))['supply_chain_this_week']['entries'][0]
+        self.assertEqual(entry['match_status'], 'not_confirmed')
+
+
 class MaliciousPackageTests(TestCase):
     def setUp(self):
         chart = Repository.objects.create(name='helm/web', url='https://x/helm/web', repository_type='helm', status=True)
@@ -176,9 +195,12 @@ class AdvisoryPackageParsingTests(TestCase):
         self.assertEqual(specs, [
             PackageSpec('npm', '@scope/pkg'),
             PackageSpec('maven', 'lib', 'org.example'),
-            PackageSpec('deb', 'glibc'),
             PackageSpec('deb', 'openssh'),
         ])
+
+    def test_vendor_rebuild_ecosystems_name_no_packages(self):
+        self.assertEqual(parse_advisory_packages(
+            {'ecosystem': 'Root', 'packages': ['Root:Debian:12/krb5', 'Root:Debian:12/rootio-krb5']}), [])
 
     def test_osv_ranges_open_from_zero_affect_every_version(self):
         record = {'affected': [{'package': {'name': 'x'}, 'ranges': [{'events': [{'introduced': '0'}]}]}]}
@@ -226,6 +248,15 @@ class RematchPlanTests(TestCase):
         ])
         image_ids, _ = self._plan(summary)
         self.assertEqual(set(image_ids), {self.stale.pk, self.unbuilt.pk})
+
+    def test_vendor_rebuild_advisories_do_not_select_upstream_package_images(self):
+        summary = _summary(supply_chain=[{
+            'advisory_id': 'ROOT-OS-DEBIAN-13-CVE-2026-84243', 'type': 'reviewed', 'ecosystem': 'Root',
+            'packages': ['Root:Debian:13/openssh', 'Root:Debian:13/rootio-openssh'],
+            'published_at': '2026-11-19T10:00:00Z',
+        }])
+        image_ids, _ = self._plan(summary)
+        self.assertEqual(image_ids, [])
 
     def test_images_already_on_the_newest_db_are_skipped(self):
         summary = _summary(kev=[{'vulnerability_id': 'CVE-2026-40217', 'date_added': '2026-11-24'}])

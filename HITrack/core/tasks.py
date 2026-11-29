@@ -3222,10 +3222,10 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None
         matches = scan_results.get('matches', [])
         eol_update_fields = _apply_image_os_eol_fields(image, grype_data=scan_results)
 
-        from .services.grype_processing import apply_grype_matches, structural_fingerprint
+        from .services.grype_processing import apply_grype_matches_with_retry, structural_fingerprint
         fingerprint = structural_fingerprint(matches)
         structural = image.grype_fingerprint != fingerprint
-        applied = apply_grype_matches(image, matches, structural=structural)
+        applied = apply_grype_matches_with_retry(image, matches, structural=structural)
         existing_vulns = applied['vulnerabilities']
         if applied['new_vulnerabilities']:
             # Queue only after rows are visible in the database. Routing sends

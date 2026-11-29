@@ -1,7 +1,8 @@
 from datetime import date, datetime, timedelta
-from typing import Dict
+from typing import Dict, List
 from collections import defaultdict
 import logging
+import re
 
 from django.db.models import Exists, OuterRef
 from django.db.models.functions import Upper
@@ -18,6 +19,7 @@ from core.models import (
 )
 from core.utils.advisory_packages import (
     find_packages_in_images,
+    is_vendor_rebuild_ecosystem,
     osv_affected_versions,
     parse_advisory_packages,
 )
@@ -293,6 +295,27 @@ def _normalize_identifier_candidates(identifier_candidates):
     return normalized_candidates
 
 
+# Distro advisory IDs that wrap a single CVE, e.g. ALPINE-CVE-2026-1234 or
+# UBUNTU-CVE-2026-1234. Multi-part vendor IDs (ROOT-OS-DEBIAN-12-CVE-...) do not match.
+_DISTRO_CVE_ID_RE = re.compile(r'^[A-Z][A-Z0-9]*-(CVE-\d{4}-\d{4,})$', re.IGNORECASE)
+
+
+def _supply_chain_identifiers(entry: Dict) -> List[Dict]:
+    candidates = [
+        {'identifier': entry.get('ghsa_id'), 'match_type': 'GHSA ID'},
+        {'identifier': entry.get('cve_id'), 'match_type': 'CVE ID'},
+        {'identifier': entry.get('osv_id'), 'match_type': 'OSV ID'},
+        *[{'identifier': alias, 'match_type': 'Alias'} for alias in (entry.get('aliases') or [])],
+        {'identifier': entry.get('advisory_id'), 'match_type': 'Advisory ID'},
+    ]
+    if not is_vendor_rebuild_ecosystem(entry.get('ecosystem')):
+        for value in (entry.get('osv_id'), entry.get('advisory_id'), *(entry.get('aliases') or [])):
+            found = _DISTRO_CVE_ID_RE.match(str(value or '').strip())
+            if found:
+                candidates.append({'identifier': found.group(1).upper(), 'match_type': 'CVE in advisory ID'})
+    return candidates
+
+
 def _augment_entries_with_hitrack_presence(
     entries,
     identifier_resolver,
@@ -513,16 +536,7 @@ def _refresh_summary_hitrack_presence(summary: Dict) -> Dict:
         **supply_bucket,
         **_augment_entries_with_hitrack_presence(
             supply_bucket.get('entries') or [],
-            lambda entry: [
-                {'identifier': entry.get('ghsa_id'), 'match_type': 'GHSA ID'},
-                {'identifier': entry.get('cve_id'), 'match_type': 'CVE ID'},
-                {'identifier': entry.get('osv_id'), 'match_type': 'OSV ID'},
-                *[
-                    {'identifier': alias, 'match_type': 'Alias'}
-                    for alias in (entry.get('aliases') or [])
-                ],
-                {'identifier': entry.get('advisory_id'), 'match_type': 'Advisory ID'},
-            ],
+            _supply_chain_identifiers,
             total_count=supply_bucket.get('count'),
             package_resolver=_malware_packages,
         ),
@@ -646,31 +660,7 @@ def build_live_weekly_threat_intel_summary(limit: int | None = 5) -> Dict:
     kev_summary['collection_status'] = kev_collection_status
     supply_chain_summary = _augment_entries_with_hitrack_presence(
         supply_chain_summary.get('entries', []),
-        lambda entry: [
-            {
-                'identifier': entry.get('ghsa_id'),
-                'match_type': 'GHSA ID',
-            },
-            {
-                'identifier': entry.get('cve_id'),
-                'match_type': 'CVE ID',
-            },
-            {
-                'identifier': entry.get('osv_id'),
-                'match_type': 'OSV ID',
-            },
-            *[
-                {
-                    'identifier': alias,
-                    'match_type': 'Alias',
-                }
-                for alias in (entry.get('aliases') or [])
-            ],
-            {
-                'identifier': entry.get('advisory_id'),
-                'match_type': 'Advisory ID',
-            },
-        ],
+        _supply_chain_identifiers,
         total_count=supply_chain_summary.get('count'),
         package_resolver=_malware_packages,
     )

@@ -2,7 +2,7 @@ import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.db import connection
+from django.db import OperationalError, connection
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 
@@ -14,7 +14,11 @@ from core.models import (
     Image,
     Vulnerability,
 )
-from core.services.grype_processing import apply_grype_matches, structural_fingerprint
+from core.services.grype_processing import (
+    apply_grype_matches,
+    apply_grype_matches_with_retry,
+    structural_fingerprint,
+)
 from core.services.purl import component_identity
 from core.tasks import _determine_fix_metadata, process_grype_scan_results
 
@@ -261,3 +265,28 @@ class FingerprintSkipTests(TestCase):
         image_updates = [q['sql'] for q in ctx.captured_queries if q['sql'].startswith('UPDATE "core_image"')]
         self.assertTrue(any('"grype_fingerprint"' in sql for sql in image_updates))
         self.assertFalse(any('"grype_data"' in sql for sql in image_updates))
+
+
+class DeadlockRetryTests(TestCase):
+    @patch('core.services.grype_processing.time.sleep')
+    def test_deadlock_is_retried(self, _sleep):
+        with patch('core.services.grype_processing.apply_grype_matches',
+                   side_effect=[OperationalError('deadlock detected'), {'structural': True}]) as apply:
+            self.assertEqual(apply_grype_matches_with_retry(None, []), {'structural': True})
+        self.assertEqual(apply.call_count, 2)
+
+    @patch('core.services.grype_processing.time.sleep')
+    def test_other_database_errors_are_not_retried(self, _sleep):
+        with patch('core.services.grype_processing.apply_grype_matches',
+                   side_effect=OperationalError('connection refused')) as apply:
+            with self.assertRaises(OperationalError):
+                apply_grype_matches_with_retry(None, [])
+        self.assertEqual(apply.call_count, 1)
+
+    @patch('core.services.grype_processing.time.sleep')
+    def test_gives_up_after_the_last_attempt(self, _sleep):
+        with patch('core.services.grype_processing.apply_grype_matches',
+                   side_effect=OperationalError('deadlock detected')) as apply:
+            with self.assertRaises(OperationalError):
+                apply_grype_matches_with_retry(None, [], attempts=3)
+        self.assertEqual(apply.call_count, 3)

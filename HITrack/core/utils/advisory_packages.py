@@ -64,12 +64,21 @@ class PackageSpec:
         return f'{self.purl_type}/{name}' if self.purl_type else name
 
 
+# OSV ecosystems for third-party rebuilds of upstream packages (e.g. "Root:Debian:12").
+# Their advisories describe the vendor's own builds, so an upstream package with the same
+# name is not evidence that the advisory applies.
+VENDOR_REBUILD_ECOSYSTEMS = frozenset({'root', 'echo', 'minimos', 'bellsoft hardened containers'})
+
+
+def is_vendor_rebuild_ecosystem(value) -> bool:
+    head = str(value or '').split(':', 1)[0].strip().casefold()
+    return head in VENDOR_REBUILD_ECOSYSTEMS
+
+
 def _ecosystem_purl_type(value):
-    if not value:
+    if not value or is_vendor_rebuild_ecosystem(value):
         return None
     tokens = [token.strip() for token in str(value).split(':') if token.strip()]
-    if tokens and tokens[0].casefold() == 'root' and len(tokens) > 1:
-        tokens = tokens[1:]  # Root.io patched distro packages, e.g. Root:Debian:13
     return ECOSYSTEM_PURL_TYPES.get(tokens[0].casefold()) if tokens else None
 
 
@@ -84,7 +93,10 @@ def _spec(purl_type, name):
 
 
 def parse_advisory_packages(entry) -> list[PackageSpec]:
-    """Return the distinct packages an advisory entry names."""
+    """Return the distinct packages an advisory entry names. Packages from vendor
+    rebuild ecosystems are skipped (see VENDOR_REBUILD_ECOSYSTEMS)."""
+    if is_vendor_rebuild_ecosystem(entry.get('ecosystem')):
+        return []
     entry_type = _ecosystem_purl_type(entry.get('ecosystem'))
     specs = []
     for label in entry.get('packages') or []:
@@ -92,6 +104,8 @@ def parse_advisory_packages(entry) -> list[PackageSpec]:
         if not label:
             continue
         head, slash, rest = label.partition('/')
+        if slash and is_vendor_rebuild_ecosystem(head):
+            continue
         prefixed_type = _ecosystem_purl_type(head) if slash else None
         spec = _spec(prefixed_type, rest) if prefixed_type else _spec(entry_type, label)
         if spec and spec not in specs:

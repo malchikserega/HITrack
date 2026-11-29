@@ -21,6 +21,10 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 
+import random
+import time
+
+from django.db import OperationalError
 from django.utils import timezone
 
 from core.models import (
@@ -104,6 +108,26 @@ def _evidence_type(annotations) -> str:
     return evidence if evidence in ('primary', 'supporting') else 'unknown'
 
 
+_DEADLOCK_SQLSTATE = '40P01'
+
+
+def _is_deadlock(exc: Exception) -> bool:
+    cause = getattr(exc, '__cause__', None)
+    return getattr(cause, 'pgcode', None) == _DEADLOCK_SQLSTATE or 'deadlock detected' in str(exc)
+
+
+def apply_grype_matches_with_retry(image, matches, *, structural=True, attempts=3) -> dict:
+    """apply_grype_matches, retried on deadlock. Each step is idempotent, so a partially
+    applied attempt is safe to repeat."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return apply_grype_matches(image, matches, structural=structural)
+        except OperationalError as exc:
+            if attempt == attempts or not _is_deadlock(exc):
+                raise
+            time.sleep(0.2 * attempt + random.random() * 0.3)
+
+
 def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) -> dict:
     """Persist ``matches`` for ``image``. Returns ``{'vulnerabilities': {id: Vulnerability},
     'new_vulnerabilities': [Vulnerability], 'structural': bool}``."""
@@ -115,7 +139,9 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
     # Vulnerabilities: last match wins for severity/description/EPSS.
     desired_vuln = {m.vuln_id: m for m in parsed}
     vulns = {v.vulnerability_id: v for v in Vulnerability.objects.filter(vulnerability_id__in=desired_vuln)}
-    missing_ids = [vid for vid in desired_vuln if vid not in vulns]
+    # Every bulk write below orders its rows by key so concurrent workers lock rows in the
+    # same order (unordered batches deadlock against each other).
+    missing_ids = sorted(vid for vid in desired_vuln if vid not in vulns)
     if missing_ids:
         Vulnerability.objects.bulk_create(
             [
@@ -140,6 +166,7 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
             v.severity, v.description, v.epss, v.updated_at = m.severity, m.description, m.epss, now
             changed_vulns.append(v)
     if changed_vulns:
+        changed_vulns.sort(key=lambda v: v.pk)
         Vulnerability.objects.bulk_update(changed_vulns, ['severity', 'description', 'epss', 'updated_at'], batch_size=500)
 
     package_matches = [m for m in parsed if m.identity]
@@ -161,7 +188,7 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
         return found
 
     components = load_components(list(first_by_identity))
-    missing_identities = [i for i in first_by_identity if i not in components]
+    missing_identities = sorted(i for i in first_by_identity if i not in components)
     if missing_identities:
         Component.objects.bulk_create([
             Component(
@@ -179,6 +206,7 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
             component.type, component.updated_at = concrete_type[identity], now
             retyped.append(component)
     if retyped:
+        retyped.sort(key=lambda c: c.pk)
         Component.objects.bulk_update(retyped, ['type', 'updated_at'], batch_size=500)
 
     # Component versions: create missing; fill PURL/CPEs only while empty.
@@ -199,7 +227,7 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
         return {(cv.component_id, cv.version): cv for cv in rows if (cv.component_id, cv.version) in wanted_cv}
 
     versions = load_versions()
-    missing_cv = [k for k in wanted_cv if k not in versions]
+    missing_cv = sorted((k for k in wanted_cv if k not in versions), key=lambda k: (str(k[0]), k[1]))
     if missing_cv:
         ComponentVersion.objects.bulk_create(
             [
@@ -225,6 +253,7 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
             cv.updated_at = now
             filled.append(cv)
     if filled:
+        filled.sort(key=lambda cv: cv.pk)
         ComponentVersion.objects.bulk_update(filled, ['purl', 'cpes', 'updated_at'], batch_size=500)
 
     def cv_for(m: _Match):
@@ -240,7 +269,7 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
         linked = set(image.component_versions.values_list('pk', flat=True))
         to_link = {cv.pk for cv in versions.values()} - linked
         if to_link:
-            image.component_versions.add(*to_link)
+            image.component_versions.add(*sorted(to_link))
 
         existing_locations = set(
             ComponentLocation.objects.filter(image=image).values_list('component_version_id', 'path')
@@ -266,7 +295,8 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
                     annotations=annotations,
                 )
         if new_locations:
-            ComponentLocation.objects.bulk_create(list(new_locations.values()), ignore_conflicts=True, batch_size=1000)
+            ordered = [new_locations[k] for k in sorted(new_locations, key=lambda k: (str(k[0]), k[1]))]
+            ComponentLocation.objects.bulk_create(ordered, ignore_conflicts=True, batch_size=1000)
 
     # Component-vulnerability pairs: last match wins for fix metadata.
     wanted_cvv: dict[tuple, dict] = {}
@@ -285,7 +315,7 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
                 if (r.component_version_id, r.vulnerability_id) in wanted_cvv}
 
     pairs = load_cvv() if wanted_cvv else {}
-    missing_pairs = [k for k in wanted_cvv if k not in pairs]
+    missing_pairs = sorted((k for k in wanted_cvv if k not in pairs), key=lambda k: (str(k[0]), str(k[1])))
     if missing_pairs:
         ComponentVersionVulnerability.objects.bulk_create(
             [
@@ -305,6 +335,7 @@ def apply_grype_matches(image, matches: list[dict], *, structural: bool = True) 
             row.updated_at = now
             changed_pairs.append(row)
     if changed_pairs:
+        changed_pairs.sort(key=lambda r: r.pk)
         ComponentVersionVulnerability.objects.bulk_update(changed_pairs, _FIX_FIELDS + ['updated_at'], batch_size=500)
 
     return {'vulnerabilities': vulns, 'new_vulnerabilities': new_vulnerabilities, 'structural': structural}
