@@ -1628,43 +1628,11 @@ def build_dashboard_fixability_analytics():
     }
 
 
-def _aggregate_asset_rows(rows, asset_type: str, name_builder):
-    assets = {}
-    for row in rows:
-        asset_uuid = str(row['asset_uuid'])
-        asset = assets.setdefault(
-            asset_uuid,
-            {
-                'uuid': asset_uuid,
-                'name': name_builder(row),
-                'asset_type': asset_type,
-                'weighted_risk_score': 0.0,
-                'unique_vulnerabilities': 0,
-                'critical_vulnerabilities': 0,
-                'kev_vulnerabilities': 0,
-            },
-        )
-        fixability_category = get_fixability_category_from_priority(row['max_fix_priority'] or 0)
-        risk_score = calculate_weighted_risk_score(
-            severity=row['vulnerability__severity'],
-            epss=row['vulnerability__epss'],
-            cisa_kev=bool(row['vulnerability__details__cisa_kev_known_exploited']),
-            exploit_available=bool(row['vulnerability__details__exploit_available']),
-            ransomware=row['vulnerability__details__cisa_kev_ransomware_use'] == 'Known',
-            currently_present=True,
-            not_fixable=fixability_category != 'fixable_now',
-        )
-        asset['weighted_risk_score'] += risk_score
-        asset['unique_vulnerabilities'] += 1
-        if row['vulnerability__severity'] == 'CRITICAL':
-            asset['critical_vulnerabilities'] += 1
-        if row['vulnerability__details__cisa_kev_known_exploited']:
-            asset['kev_vulnerabilities'] += 1
-
-    ranked_assets = list(assets.values())
-    for asset in ranked_assets:
+def _rank_assets(assets):
+    ranked = list(assets)
+    for asset in ranked:
         asset['weighted_risk_score'] = round(asset['weighted_risk_score'], 2)
-    ranked_assets.sort(
+    ranked.sort(
         key=lambda asset: (
             -asset['weighted_risk_score'],
             -asset['critical_vulnerabilities'],
@@ -1672,188 +1640,207 @@ def _aggregate_asset_rows(rows, asset_type: str, name_builder):
             asset['name'],
         )
     )
-    return ranked_assets
+    return ranked
 
 
 def build_dashboard_risk_rankings(limit: int = 5):
-    from ..models import ComponentVersionVulnerability
+    """Top vulnerabilities, repositories, tags, images and releases by weighted risk.
 
-    base_queryset = ComponentVersionVulnerability.objects.filter(
-        component_version__images__scan_status='success',
+    An asset's score sums, over the distinct vulnerabilities in its scanned
+    images, each vulnerability's risk at the best fix status seen in that
+    asset. One SQL aggregate per asset type joined every vulnerable component
+    to every image, tag and release (millions of rows, minutes per dashboard
+    load), so each table is read once and the links are streamed image by
+    image. Only the vulnerability map of the current image, and the maps of
+    repositories, releases and multi-image tags, are held at a time.
+    """
+    from ..models import (
+        ComponentVersion,
+        ComponentVersionVulnerability,
+        Image,
+        RepositoryTag,
+        RepositoryTagRelease,
+        Vulnerability,
     )
 
-    vulnerability_rows = base_queryset.values(
-        'vulnerability__uuid',
-        'vulnerability__vulnerability_id',
-        'vulnerability__severity',
-        'vulnerability__epss',
-        'vulnerability__details__cisa_kev_known_exploited',
-        'vulnerability__details__exploit_available',
-        'vulnerability__details__cisa_kev_ransomware_use',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
-        active_images_count=Count('component_version__images', distinct=True),
+    # Keys are UUID text and vulnerability indexes rather than uuid.UUID objects:
+    # building and hashing millions of those dominated the run time.
+    def text(field):
+        return Cast(field, output_field=models.TextField())
+
+    vulnerability_index = {}
+    component_vulnerabilities = defaultdict(dict)
+    for component_version_id, vulnerability_uuid, fix_status in ComponentVersionVulnerability.objects.annotate(
+        cv=text('component_version_id'), vuln=text('vulnerability_id'),
+    ).values_list('cv', 'vuln', 'fix_status').iterator(chunk_size=10000):
+        vulnerability_id = vulnerability_index.setdefault(vulnerability_uuid, len(vulnerability_index))
+        priorities = component_vulnerabilities[component_version_id]
+        priority = FIXABILITY_PRIORITY.get(fix_status, 0)
+        if priority > priorities.get(vulnerability_id, -1):
+            priorities[vulnerability_id] = priority
+
+    vulnerabilities = {}
+    for row in Vulnerability.objects.filter(
+        uuid__in=list(vulnerability_index),
+    ).annotate(key=text('uuid')).values_list(
+        'key', 'vulnerability_id', 'severity', 'epss',
+        'details__cisa_kev_known_exploited', 'details__exploit_available', 'details__cisa_kev_ransomware_use',
+    ):
+        uuid, name, severity, epss, kev, exploit, ransomware = row
+        vulnerabilities[vulnerability_index[uuid]] = {
+            'uuid': uuid,
+            'name': name,
+            'severity': severity,
+            # Indexed by "not fixable now"; assets always count as currently present.
+            'risk': [
+                calculate_weighted_risk_score(
+                    severity=severity,
+                    epss=epss,
+                    cisa_kev=bool(kev),
+                    exploit_available=bool(exploit),
+                    ransomware=ransomware == 'Known',
+                    currently_present=True,
+                    not_fixable=not_fixable,
+                )
+                for not_fixable in (False, True)
+            ],
+            'critical': severity == 'CRITICAL',
+            'kev': bool(kev),
+        }
+
+    image_names = dict(
+        Image.objects.filter(scan_status='success').annotate(key=text('uuid')).values_list('key', 'name')
     )
+    image_tags = defaultdict(list)
+    tag_image_counts = defaultdict(int)
+    for image_id, tag_id in Image.repository_tags.through.objects.filter(
+        image__scan_status='success',
+    ).annotate(image_key=text('image_id'), tag_key=text('repositorytag_id')).values_list('image_key', 'tag_key'):
+        image_tags[image_id].append(tag_id)
+        tag_image_counts[tag_id] += 1
+    tags = {
+        uuid: (repository_id, repository_name, tag)
+        for uuid, repository_id, repository_name, tag in RepositoryTag.objects.filter(
+            uuid__in=list(tag_image_counts),
+        ).annotate(key=text('uuid'), repository_key=text('repository_id')).values_list(
+            'key', 'repository_key', 'repository__name', 'tag',
+        )
+    }
+    tag_releases = defaultdict(set)
+    release_names = {}
+    for tag_id, release_id, release_name in RepositoryTagRelease.objects.filter(
+        repository_tag_id__in=list(tags),
+    ).annotate(tag_key=text('repository_tag_id'), release_key=text('release_id')).values_list(
+        'tag_key', 'release_key', 'release__name',
+    ):
+        tag_releases[tag_id].add(release_id)
+        release_names[release_id] = release_name
+
+    def new_asset(uuid, name, asset_type):
+        return {
+            'uuid': str(uuid),
+            'name': name,
+            'asset_type': asset_type,
+            'weighted_risk_score': 0.0,
+            'unique_vulnerabilities': 0,
+            'critical_vulnerabilities': 0,
+            'kev_vulnerabilities': 0,
+        }
+
+    def score(asset, priorities):
+        for vulnerability_id, priority in priorities.items():
+            vulnerability = vulnerabilities[vulnerability_id]
+            not_fixable = get_fixability_category_from_priority(priority) != 'fixable_now'
+            asset['weighted_risk_score'] += vulnerability['risk'][not_fixable]
+            asset['unique_vulnerabilities'] += 1
+            if vulnerability['critical']:
+                asset['critical_vulnerabilities'] += 1
+            if vulnerability['kev']:
+                asset['kev_vulnerabilities'] += 1
+        return asset
+
+    def merge(target, priorities):
+        for vulnerability_id, priority in priorities.items():
+            if priority > target.get(vulnerability_id, -1):
+                target[vulnerability_id] = priority
+
+    vulnerability_priority = {}
+    repository_priorities = defaultdict(dict)
+    release_priorities = defaultdict(dict)
+    shared_tag_priorities = defaultdict(dict)
+    image_assets, tag_assets = [], []
+
+    def finish_image(image_id, priorities):
+        if not priorities:
+            return
+        merge(vulnerability_priority, priorities)
+        image_asset = score(new_asset(image_id, image_names[image_id], 'image'), priorities)
+        image_assets.append(image_asset)
+        repositories, releases = set(), set()
+        for tag_id in image_tags.get(image_id, ()):
+            tag = tags.get(tag_id)
+            if tag is None:
+                continue
+            repositories.add(tag[0])
+            releases.update(tag_releases.get(tag_id, ()))
+            if tag_image_counts[tag_id] > 1:
+                merge(shared_tag_priorities[tag_id], priorities)
+            else:
+                # A tag on a single image has exactly that image's vulnerabilities.
+                tag_assets.append(dict(
+                    image_asset, uuid=str(tag_id), name=f'{tag[1]}:{tag[2]}', asset_type='repository_tag',
+                ))
+        for repository_id in repositories:
+            merge(repository_priorities[repository_id], priorities)
+        for release_id in releases:
+            merge(release_priorities[release_id], priorities)
+
+    current_image, current_priorities = None, {}
+    for image_id, component_version_id in ComponentVersion.images.through.objects.filter(
+        image__scan_status='success',
+        componentversion_id__in=list(component_vulnerabilities),
+    ).annotate(image_key=text('image_id'), cv_key=text('componentversion_id')).order_by('image_id').values_list(
+        'image_key', 'cv_key',
+    ).iterator(chunk_size=10000):
+        if image_id != current_image:
+            finish_image(current_image, current_priorities)
+            current_image, current_priorities = image_id, {}
+        merge(current_priorities, component_vulnerabilities[component_version_id])
+    finish_image(current_image, current_priorities)
 
     vulnerability_rankings = []
-    for row in vulnerability_rows:
-        fixability_category = get_fixability_category_from_priority(row['max_fix_priority'] or 0)
+    for vulnerability_id, priority in vulnerability_priority.items():
+        vulnerability = vulnerabilities[vulnerability_id]
+        not_fixable = get_fixability_category_from_priority(priority) != 'fixable_now'
         vulnerability_rankings.append({
-            'uuid': str(row['vulnerability__uuid']),
-            'name': row['vulnerability__vulnerability_id'],
+            'uuid': vulnerability['uuid'],
+            'name': vulnerability['name'],
             'asset_type': 'vulnerability',
-            'weighted_risk_score': calculate_weighted_risk_score(
-                severity=row['vulnerability__severity'],
-                epss=row['vulnerability__epss'],
-                cisa_kev=bool(row['vulnerability__details__cisa_kev_known_exploited']),
-                exploit_available=bool(row['vulnerability__details__exploit_available']),
-                ransomware=row['vulnerability__details__cisa_kev_ransomware_use'] == 'Known',
-                currently_present=(row['active_images_count'] or 0) > 0,
-                not_fixable=fixability_category != 'fixable_now',
-            ),
-            'severity': row['vulnerability__severity'],
-            'currently_present': (row['active_images_count'] or 0) > 0,
+            'weighted_risk_score': vulnerability['risk'][not_fixable],
+            'severity': vulnerability['severity'],
+            'currently_present': True,
         })
     vulnerability_rankings.sort(
         key=lambda item: (-item['weighted_risk_score'], -get_severity_rank(item['severity']), item['name'])
     )
 
-    repository_rows = base_queryset.annotate(
-        asset_uuid=models.F('component_version__images__repository_tags__repository__uuid'),
-        repository_name=models.F('component_version__images__repository_tags__repository__name'),
-        vulnerability_severity=models.F('vulnerability__severity'),
-        vulnerability_epss=models.F('vulnerability__epss'),
-        vulnerability_kev=models.F('vulnerability__details__cisa_kev_known_exploited'),
-        vulnerability_exploit=models.F('vulnerability__details__exploit_available'),
-        vulnerability_ransomware=models.F('vulnerability__details__cisa_kev_ransomware_use'),
-    ).exclude(
-        asset_uuid__isnull=True,
-    ).values(
-        'asset_uuid',
-        'repository_name',
-        'vulnerability__uuid',
-        'vulnerability_severity',
-        'vulnerability_epss',
-        'vulnerability_kev',
-        'vulnerability_exploit',
-        'vulnerability_ransomware',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
+    tag_assets.extend(
+        score(new_asset(tag_id, f'{tags[tag_id][1]}:{tags[tag_id][2]}', 'repository_tag'), priorities)
+        for tag_id, priorities in shared_tag_priorities.items()
     )
-
-    tag_rows = base_queryset.annotate(
-        asset_uuid=models.F('component_version__images__repository_tags__uuid'),
-        repository_name=models.F('component_version__images__repository_tags__repository__name'),
-        tag_name=models.F('component_version__images__repository_tags__tag'),
-        vulnerability_severity=models.F('vulnerability__severity'),
-        vulnerability_epss=models.F('vulnerability__epss'),
-        vulnerability_kev=models.F('vulnerability__details__cisa_kev_known_exploited'),
-        vulnerability_exploit=models.F('vulnerability__details__exploit_available'),
-        vulnerability_ransomware=models.F('vulnerability__details__cisa_kev_ransomware_use'),
-    ).exclude(
-        asset_uuid__isnull=True,
-    ).values(
-        'asset_uuid',
-        'repository_name',
-        'tag_name',
-        'vulnerability__uuid',
-        'vulnerability_severity',
-        'vulnerability_epss',
-        'vulnerability_kev',
-        'vulnerability_exploit',
-        'vulnerability_ransomware',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
-    )
-
-    image_rows = base_queryset.annotate(
-        asset_uuid=models.F('component_version__images__uuid'),
-        image_name=models.F('component_version__images__name'),
-        vulnerability_severity=models.F('vulnerability__severity'),
-        vulnerability_epss=models.F('vulnerability__epss'),
-        vulnerability_kev=models.F('vulnerability__details__cisa_kev_known_exploited'),
-        vulnerability_exploit=models.F('vulnerability__details__exploit_available'),
-        vulnerability_ransomware=models.F('vulnerability__details__cisa_kev_ransomware_use'),
-    ).exclude(
-        asset_uuid__isnull=True,
-    ).values(
-        'asset_uuid',
-        'image_name',
-        'vulnerability__uuid',
-        'vulnerability_severity',
-        'vulnerability_epss',
-        'vulnerability_kev',
-        'vulnerability_exploit',
-        'vulnerability_ransomware',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
-    )
-
-    release_rows = base_queryset.annotate(
-        asset_uuid=models.F('component_version__images__repository_tags__releases__release__uuid'),
-        release_name=models.F('component_version__images__repository_tags__releases__release__name'),
-        vulnerability_severity=models.F('vulnerability__severity'),
-        vulnerability_epss=models.F('vulnerability__epss'),
-        vulnerability_kev=models.F('vulnerability__details__cisa_kev_known_exploited'),
-        vulnerability_exploit=models.F('vulnerability__details__exploit_available'),
-        vulnerability_ransomware=models.F('vulnerability__details__cisa_kev_ransomware_use'),
-    ).exclude(
-        asset_uuid__isnull=True,
-    ).values(
-        'asset_uuid',
-        'release_name',
-        'vulnerability__uuid',
-        'vulnerability_severity',
-        'vulnerability_epss',
-        'vulnerability_kev',
-        'vulnerability_exploit',
-        'vulnerability_ransomware',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
-    )
-
-    def normalize_asset_rows(raw_rows):
-        normalized = []
-        for row in raw_rows:
-            normalized.append({
-                'asset_uuid': row['asset_uuid'],
-                'max_fix_priority': row['max_fix_priority'],
-                'vulnerability__severity': row.get('vulnerability_severity'),
-                'vulnerability__epss': row.get('vulnerability_epss'),
-                'vulnerability__details__cisa_kev_known_exploited': row.get('vulnerability_kev'),
-                'vulnerability__details__exploit_available': row.get('vulnerability_exploit'),
-                'vulnerability__details__cisa_kev_ransomware_use': row.get('vulnerability_ransomware'),
-                **row,
-            })
-        return normalized
-
-    repositories = _aggregate_asset_rows(
-        normalize_asset_rows(repository_rows),
-        'repository',
-        lambda row: row['repository_name'],
-    )[:limit]
-    tags = _aggregate_asset_rows(
-        normalize_asset_rows(tag_rows),
-        'repository_tag',
-        lambda row: f"{row['repository_name']}:{row['tag_name']}",
-    )[:limit]
-    images = _aggregate_asset_rows(
-        normalize_asset_rows(image_rows),
-        'image',
-        lambda row: row['image_name'],
-    )[:limit]
-    releases = _aggregate_asset_rows(
-        normalize_asset_rows(release_rows),
-        'release',
-        lambda row: row['release_name'],
-    )[:limit]
-
+    repository_names = {repository_id: name for repository_id, name, _ in tags.values()}
     return {
         'vulnerabilities': vulnerability_rankings[:limit],
-        'repositories': repositories,
-        'tags': tags,
-        'images': images,
-        'releases': releases,
+        'repositories': _rank_assets(
+            score(new_asset(repository_id, repository_names[repository_id], 'repository'), priorities)
+            for repository_id, priorities in repository_priorities.items()
+        )[:limit],
+        'tags': _rank_assets(tag_assets)[:limit],
+        'images': _rank_assets(image_assets)[:limit],
+        'releases': _rank_assets(
+            score(new_asset(release_id, release_names[release_id], 'release'), priorities)
+            for release_id, priorities in release_priorities.items()
+        )[:limit],
     }
 
 
