@@ -47,10 +47,8 @@ from .utils.threat_intel import get_dashboard_weekly_threat_intel
 from .utils.image_vulnerability_summary import build_grype_vulnerability_summary
 from .utils.prioritization import build_prioritization_payload
 from .utils.analytics import (
-    build_dashboard_fixability_analytics,
     build_base_lineage_grouped_queryset,
     build_base_lineage_image_queryset,
-    build_dashboard_risk_rankings,
     build_shared_root_cause_queryset,
     build_release_delta_summary,
     get_latest_root_cause_analytics_snapshots,
@@ -689,10 +687,9 @@ def _build_dashboard_threat_intel_payload():
 
 
 def _build_dashboard_analytics_payload():
-    return {
-        'risk_rankings': build_dashboard_risk_rankings(limit=5),
-        'fixability_analytics': build_dashboard_fixability_analytics(),
-    }
+    from .services.dashboard_analytics import get_dashboard_analytics
+
+    return get_dashboard_analytics()
 
 
 def _build_dashboard_root_causes_payload():
@@ -4724,7 +4721,7 @@ class StatsViewSet(viewsets.ViewSet):
     def dashboard_threat_intel(self, request):
         return Response(_build_dashboard_threat_intel_payload())
 
-    @method_decorator(cache_page(60))
+    # Served from the copy the "Refresh Dashboard Analytics" task stores.
     @action(detail=False, methods=['get'], url_path='dashboard-analytics')
     def dashboard_analytics(self, request):
         return Response(_build_dashboard_analytics_payload())

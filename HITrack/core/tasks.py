@@ -6794,6 +6794,21 @@ def prune_scan_artifacts(keep: int | None = None):
     }
 
 
+@celery_app.task(name="Refresh Dashboard Analytics", time_limit=900, soft_time_limit=840)
+def refresh_dashboard_analytics_task():
+    """Precompute the dashboard risk rankings and fixability analytics."""
+    from .services.dashboard_analytics import refresh_dashboard_analytics
+
+    started = time.time()
+    payload = refresh_dashboard_analytics()
+    return {
+        'status': 'success',
+        'task_name': 'Refresh Dashboard Analytics',
+        'generated_at': payload['analytics_generated_at'],
+        'processing_time': round(time.time() - started, 1),
+    }
+
+
 @celery_app.task(name="Cleanup Root Cause Analytics Snapshots")
 def cleanup_root_cause_analytics_snapshots(retention_days: int = 30):
     from .utils.analytics import cleanup_old_root_cause_analytics_snapshots

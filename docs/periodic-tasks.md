@@ -35,6 +35,7 @@ This is a starting point, not a universal retention or capacity policy:
 | `Rescan Current Images` | weekly (Sun 03:00 UTC), installed automatically | Re-run Grype from the stored SBOM, without pulling, for images on the currently selected tags and every image attached to a Cluster or Release. |
 | `Rematch Images For Threat Intel` | daily (02:45 UTC), installed automatically | Re-match images built against an older Grype database when new KEV or malicious-package intelligence arrives. |
 | `Prune Scan Artifacts` | daily (06:15 UTC), installed automatically | Delete stored SBOM/Grype report files beyond `HITRACK_SCAN_ARTIFACT_RETENTION` per image and kind. |
+| `Refresh Dashboard Analytics` | every 5 minutes, installed automatically | Precompute the dashboard risk rankings and fixability analytics; the dashboard serves the stored copy and computes on the request only when none is stored. |
 
 For example, schedule JFrog discovery at 01:00 and repository tag scanning at 02:00 so newly created repositories are active before tags are listed.
 

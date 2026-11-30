@@ -329,6 +329,7 @@ CELERY_TASK_ROUTES = {
     'Backfill Image SBOM Security Metadata': {'queue': 'enrichment', 'routing_key': 'enrichment'},
     'Recalculate Vulnerability Fix Availability': {'queue': 'light', 'routing_key': 'light'},
     'Prune Scan Artifacts': {'queue': 'light', 'routing_key': 'light'},
+    'Refresh Dashboard Analytics': {'queue': 'light', 'routing_key': 'light'},
     'Deduplicate Images by Identity': {'queue': 'light', 'routing_key': 'light'},
     'Delete Old Repository Tags': {'queue': 'light', 'routing_key': 'light'},
     'Cleanup Threat Intel Snapshots': {'queue': 'light', 'routing_key': 'light'},

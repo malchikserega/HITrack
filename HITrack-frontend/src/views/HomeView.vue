@@ -339,8 +339,15 @@
             class="dashboard-skeleton-card dashboard-skeleton-card--chart"
           />
           <v-card v-else class="chart-card" elevation="2">
-            <v-card-title class="text-h6 font-weight-bold pa-4 pb-2">
+            <v-card-title class="text-h6 font-weight-bold pa-4 pb-2 d-flex align-center flex-wrap ga-2">
               Weighted Risk Rankings
+              <span
+                v-if="analyticsGeneratedAt"
+                class="text-caption text-medium-emphasis font-weight-regular"
+                :title="dashboardData.analytics_generated_at"
+              >
+                Updated {{ analyticsGeneratedAt }}
+              </span>
             </v-card-title>
             <v-card-text class="pa-4 pt-0">
               <div class="d-flex flex-wrap ga-2 mb-4">
@@ -696,7 +703,7 @@ const dashboardBlockConfig: Record<DashboardBlockKey, { endpoint: string; keys: 
   },
   analytics: {
     endpoint: 'stats/dashboard-analytics/',
-    keys: ['risk_rankings', 'fixability_analytics'],
+    keys: ['risk_rankings', 'fixability_analytics', 'analytics_generated_at'],
   },
   rootCauses: {
     endpoint: 'stats/dashboard-root-causes/',
@@ -749,6 +756,13 @@ function handleKeydown(e: KeyboardEvent) {
     keyBuffer = ''
   }
 }
+
+const analyticsGeneratedAt = computed(() => {
+  const value = dashboardData.value?.analytics_generated_at
+  if (!value) return ''
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+})
 
 const hasDashboardKey = (key: string) => Object.prototype.hasOwnProperty.call(dashboardData.value, key)
 
