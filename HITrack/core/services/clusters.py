@@ -59,6 +59,9 @@ def build_cluster_scan_progress(cluster):
     }
 
 
+INVALID_IMAGE_REFERENCE = 'Enter a valid OCI image reference including its registry host and a tag or digest.'
+
+
 def normalize_image_reference(value):
     reference = str(value or '').strip()
     if reference.startswith(('http://', 'https://')):
@@ -66,9 +69,9 @@ def normalize_image_reference(value):
         reference = f'{parsed.netloc}{parsed.path}'.rstrip('/')
     reference = reference.rstrip('/')
     if not reference or not IMAGE_REFERENCE_RE.fullmatch(reference):
-        raise ValueError('Enter a valid OCI image reference including its registry and tag or digest.')
+        raise ValueError(INVALID_IMAGE_REFERENCE)
     if '/' not in reference:
-        raise ValueError('The image reference must include a registry host.')
+        raise ValueError(INVALID_IMAGE_REFERENCE)
     return reference
 
 
@@ -135,8 +138,8 @@ def inspect_image_references(values):
     for raw_value in values:
         try:
             reference = normalize_image_reference(raw_value)
-        except ValueError as exc:
-            rows.append({'reference': str(raw_value or '').strip(), 'valid': False, 'error': str(exc)})
+        except ValueError:
+            rows.append({'reference': str(raw_value or '').strip(), 'valid': False, 'error': INVALID_IMAGE_REFERENCE})
             continue
         key = reference.lower()
         if key in seen:

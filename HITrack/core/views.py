@@ -3711,6 +3711,7 @@ class ClusterViewSet(BaseViewSet):
     @action(detail=True, methods=['post'], url_path='attach-images')
     def attach_images(self, request, uuid=None):
         from .services.clusters import (
+            INVALID_IMAGE_REFERENCE,
             find_existing_image,
             find_registry_for_reference,
             normalize_image_reference,
@@ -3734,8 +3735,10 @@ class ClusterViewSet(BaseViewSet):
         for raw_value in values:
             try:
                 reference = normalize_image_reference(raw_value)
-            except ValueError as exc:
-                results.append({'reference': str(raw_value or '').strip(), 'status': 'invalid', 'error': str(exc)})
+            except ValueError:
+                # A constant message: exception text is never returned to API clients.
+                results.append({'reference': str(raw_value or '').strip(), 'status': 'invalid',
+                                'error': INVALID_IMAGE_REFERENCE})
                 continue
             key = reference.lower()
             if key in seen:
@@ -3804,6 +3807,7 @@ class ClusterViewSet(BaseViewSet):
         an inventory by accident.
         """
         from .services.clusters import (
+            INVALID_IMAGE_REFERENCE,
             find_existing_image,
             find_registry_for_reference,
             normalize_image_reference,
@@ -3824,8 +3828,8 @@ class ClusterViewSet(BaseViewSet):
                 continue
             try:
                 reference = normalize_image_reference(raw_value)
-            except ValueError as exc:
-                invalid.append({'reference': str(raw_value).strip(), 'error': str(exc)})
+            except ValueError:
+                invalid.append({'reference': str(raw_value).strip(), 'error': INVALID_IMAGE_REFERENCE})
                 continue
             if reference.lower() not in seen:
                 seen.add(reference.lower())

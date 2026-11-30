@@ -15,6 +15,7 @@ from core.models import (
     RepositoryTag,
     RepositoryTagRelease,
 )
+from core.services.clusters import INVALID_IMAGE_REFERENCE
 from core.tasks import rescan_current_images
 from core.tests.report_storage import TempMediaMixin, attach_reports
 
@@ -59,6 +60,15 @@ class ClusterSyncImagesTests(TempMediaMixin, APITestCase):
         self.assertEqual(attached, {'registry.example/app/api:1.2.3', 'registry.example/app/worker:2.0.0'})
         self.assertTrue(Image.objects.filter(pk=self.gone.pk).exists(), 'detaching must keep the image')
         delay.assert_called_once()
+
+    def test_invalid_references_get_a_fixed_message(self):
+        response = self.client.post(self.url, {'images': ['not an image', 'api:1.0']}, format='json')
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.data['invalid'], [
+            {'reference': 'not an image', 'error': INVALID_IMAGE_REFERENCE},
+            {'reference': 'api:1.0', 'error': INVALID_IMAGE_REFERENCE},
+        ])
 
     def test_empty_inventory_is_refused_unless_explicit(self):
         refused = self.client.post(self.url, {'images': []}, format='json')
