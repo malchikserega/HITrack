@@ -67,7 +67,20 @@ def _is_image_available_locally(image_ref: str) -> bool:
     return result.returncode == 0
 
 
-def _apply_image_lineage_fields(image, component_version_purls=None):
+# Default for report arguments: load the image's current report from storage.
+# None means "no report".
+_LOAD_REPORT = object()
+
+
+def _load_report_if_needed(image, kind, payload):
+    if payload is not _LOAD_REPORT:
+        return payload
+    from .services.scan_artifacts import load_image_report
+
+    return load_image_report(image, kind)
+
+
+def _apply_image_lineage_fields(image, component_version_purls=None, sbom_data=_LOAD_REPORT):
     from .utils.lineage import derive_image_lineage, image_lineage_to_update_fields
 
     if component_version_purls is None:
@@ -76,7 +89,7 @@ def _apply_image_lineage_fields(image, component_version_purls=None):
         ).values_list('purl', flat=True)
 
     lineage = derive_image_lineage(
-        sbom_data=image.sbom_data,
+        sbom_data=_load_report_if_needed(image, 'sbom', sbom_data),
         component_version_purls=component_version_purls,
     )
     desired_fields = image_lineage_to_update_fields(lineage)
@@ -128,11 +141,11 @@ def _copy_image_lineage_fields(source_image, target_image):
     return update_fields
 
 
-def _apply_image_os_eol_fields(image, grype_data=None):
+def _apply_image_os_eol_fields(image, grype_data=_LOAD_REPORT):
     from .utils.os_eol import derive_image_os_eol_status, image_os_eol_to_update_fields
 
     image_os_eol = derive_image_os_eol_status(
-        grype_data=grype_data if grype_data is not None else image.grype_data,
+        grype_data=_load_report_if_needed(image, 'grype', grype_data),
         os_distro_name=image.os_distro_name,
         lineage_label=image.lineage_label,
     )
@@ -185,11 +198,11 @@ def _copy_image_os_eol_fields(source_image, target_image):
     return update_fields
 
 
-def _upsert_image_component_version_contexts(image, sbom_data=None):
+def _upsert_image_component_version_contexts(image, sbom_data=_LOAD_REPORT):
     from .models import ComponentVersion, ImageComponentVersionContext
     from .utils.sbom_context import build_image_component_context_map
 
-    current_sbom_data = sbom_data if sbom_data is not None else image.sbom_data
+    current_sbom_data = _load_report_if_needed(image, 'sbom', sbom_data)
     if not current_sbom_data:
         return {
             'contexts_created': 0,
@@ -1329,8 +1342,8 @@ def _reconcile_helm_tag_images(repo_tag, keep_image_ids):
         removed_count += 1
         if (
             not image.repository_tags.exclude(pk=repo_tag.pk).exists()
-            and image.sbom_data is None
-            and image.grype_data is None
+            and image.sbom_artifact_id is None
+            and image.grype_artifact_id is None
             and not image.component_versions.exists()
             and not image.component_locations.exists()
         ):
@@ -1344,15 +1357,11 @@ def _reconcile_helm_tag_images(repo_tag, keep_image_ids):
 
 
 def _has_completed_image_scan(image):
-    return (
-        image.scan_status == 'success' and
-        image.sbom_data is not None and
-        image.grype_data is not None
-    )
+    return image.scan_status == 'success' and _has_completed_image_payload(image)
 
 
 def _has_completed_image_payload(image):
-    return image.sbom_data is not None and image.grype_data is not None
+    return image.sbom_artifact_id is not None and image.grype_artifact_id is not None
 
 
 def _image_identity_lock_key(name, digest):
@@ -1398,8 +1407,8 @@ def _pick_preferred_image(images):
         images,
         key=lambda image: (
             status_rank.get(image.scan_status, 99),
-            0 if image.grype_data is not None else 1,
-            0 if image.sbom_data is not None else 1,
+            0 if image.grype_artifact_id is not None else 1,
+            0 if image.sbom_artifact_id is not None else 1,
             0 if image.digest else 1,
             image.created_at,
             str(image.pk),
@@ -1471,6 +1480,7 @@ def _copy_scan_results_to_images(image, duplicate_images):
     scan, and for reuse of a fresh result. Returns the affected tag ids.
     """
     from .models import ComponentLocation
+    from .services.scan_artifacts import copy_image_report, pointer_field
 
     source_component_versions = list(image.component_versions.values_list('pk', flat=True))
     source_locations = list(
@@ -1505,12 +1515,15 @@ def _copy_scan_results_to_images(image, duplicate_images):
         if duplicate.digest != image.digest:
             duplicate.digest = image.digest
             update_fields.append('digest')
-        if duplicate.sbom_data != image.sbom_data:
-            duplicate.sbom_data = image.sbom_data
-            update_fields.append('sbom_data')
-        if duplicate.grype_data != image.grype_data:
-            duplicate.grype_data = image.grype_data
-            update_fields.append('grype_data')
+        for kind in ('sbom', 'grype'):
+            field = pointer_field(kind)
+            previous_id = getattr(duplicate, f'{field}_id')
+            copy_image_report(image, duplicate, kind)
+            if getattr(duplicate, f'{field}_id') != previous_id:
+                update_fields.append(field)
+        if duplicate.grype_db_built != image.grype_db_built:
+            duplicate.grype_db_built = image.grype_db_built
+            update_fields.append('grype_db_built')
         if duplicate.vulnerability_summary != image.vulnerability_summary:
             duplicate.vulnerability_summary = image.vulnerability_summary
             update_fields.append('vulnerability_summary')
@@ -1643,6 +1656,8 @@ def _merge_component_context_into_image(source_context, target_image):
 
 
 def _merge_duplicate_image_group(images, normalized_digest):
+    from .services.scan_artifacts import copy_image_report
+
     if len(images) <= 1:
         return None
 
@@ -1706,12 +1721,16 @@ def _merge_duplicate_image_group(images, normalized_digest):
         if not primary.artifact_reference and duplicate.artifact_reference:
             primary.artifact_reference = duplicate.artifact_reference
             update_fields.append('artifact_reference')
-        if primary.sbom_data is None and duplicate.sbom_data is not None:
-            primary.sbom_data = duplicate.sbom_data
-            update_fields.append('sbom_data')
-        if primary.grype_data is None and duplicate.grype_data is not None:
-            primary.grype_data = duplicate.grype_data
-            update_fields.append('grype_data')
+        # The duplicate (and its stored reports) is deleted below, so the
+        # primary takes its own copy of any report it lacks.
+        if primary.sbom_artifact_id is None and duplicate.sbom_artifact_id is not None:
+            copy_image_report(duplicate, primary, 'sbom')
+            update_fields.append('sbom_artifact')
+        if primary.grype_artifact_id is None and duplicate.grype_artifact_id is not None:
+            copy_image_report(duplicate, primary, 'grype')
+            update_fields.append('grype_artifact')
+            primary.grype_db_built = duplicate.grype_db_built
+            update_fields.append('grype_db_built')
         if primary.vulnerability_summary is None and duplicate.vulnerability_summary is not None:
             primary.vulnerability_summary = duplicate.vulnerability_summary
             update_fields.append('vulnerability_summary')
@@ -1873,6 +1892,17 @@ def _sync_repository_scan_statuses(repository_ids):
 def _image_art_type(image):
     repo_tag = image.repository_tags.select_related('repository').first()
     return repo_tag.repository.repository_type if repo_tag else 'docker'
+
+
+def _prune_image_artifacts_quietly(image_id):
+    """Drop superseded stored reports of one image; never fails the calling scan."""
+    from .services.scan_artifacts import prune_image_artifacts
+
+    try:
+        return prune_image_artifacts(image_id)
+    except Exception as exc:
+        logger.warning("Could not prune stored reports of image %s: %s", image_id, exc)
+        return 0
 
 
 def _finish_scan_run(scan_run_uuid, *, error='', source_image=None):
@@ -2056,13 +2086,13 @@ def generate_sbom_and_create_components(
 
         # Update status to in_process
         image.scan_status = 'in_process'
-        image.save()
+        image.save(update_fields=['scan_status', 'updated_at'])
         
         image_ref = _select_sbom_pull_reference(image, art_type=art_type)
         if not is_safe_image_ref(image_ref):
             logger.error(f"Unsafe image_ref: {image_ref}")
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             raise ValueError("Unsafe image reference")
 
         # Resolve registry metadata without performing network authentication.
@@ -2113,7 +2143,7 @@ def generate_sbom_and_create_components(
                         else:
                             logger.error(f"Failed to login to registry {registry_host}: {stderr}")
                             image.scan_status = 'error'
-                            image.save()
+                            image.save(update_fields=['scan_status', 'updated_at'])
                             raise
 
                     logger.info(f"Retrying pull for {image_ref}")
@@ -2123,12 +2153,12 @@ def generate_sbom_and_create_components(
                     except subprocess.CalledProcessError:
                         logger.error(f"Failed to pull image {image_ref} even after login attempt")
                         image.scan_status = 'error'
-                        image.save()
+                        image.save(update_fields=['scan_status', 'updated_at'])
                         raise
                 else:
                     logger.error(f"Failed to pull image {image_ref} and no registry credentials available")
                     image.scan_status = 'error'
-                    image.save()
+                    image.save(update_fields=['scan_status', 'updated_at'])
                     raise
 
         # Get image SHA if not already set
@@ -2145,7 +2175,7 @@ def generate_sbom_and_create_components(
                 repo_digests = inspect_data[0].get('RepoDigests', [])
                 if repo_digests:
                     image.digest = repo_digests[0].split('@')[1]
-                    image.save()
+                    image.save(update_fields=['digest', 'updated_at'])
                     logger.info(f"Set image SHA to {image.digest}")
 
         # Generate SBOM
@@ -2161,23 +2191,25 @@ def generate_sbom_and_create_components(
                 text=True
             )
 
-            # Read and save SBOM data
             with open(temp_file_path, 'r') as f:
-                image.sbom_data = json.load(f)
-            # Keep an immutable raw copy through Django storage. Existing JSON fields
-            # remain a backwards-compatible read cache during the migration period.
-            from .services.scans import store_raw_artifact
-            store_raw_artifact(image, 'sbom', image.sbom_data, scan_run=scan_run)
+                sbom_data = json.load(f)
+            from .services.scan_artifacts import store_image_report
+            store_image_report(image, 'sbom', sbom_data, scan_run=scan_run)
             # Reset stale Grype data so the follow-up vulnerability scan is always rerun.
-            image.grype_data = None
+            image.grype_artifact = None
+            image.grype_db_built = None
+            image.grype_fingerprint = None
             image.vulnerability_summary = None
             image.scan_status = 'in_process'
-            lineage_update_fields = _apply_image_lineage_fields(image)
+            lineage_update_fields = _apply_image_lineage_fields(image, sbom_data=sbom_data)
             eol_update_fields = _apply_image_os_eol_fields(image, grype_data=None)
+            del sbom_data
             image.save(
                 update_fields=[
-                    'sbom_data',
-                    'grype_data',
+                    'sbom_artifact',
+                    'grype_artifact',
+                    'grype_db_built',
+                    'grype_fingerprint',
                     'vulnerability_summary',
                     'scan_status',
                     *lineage_update_fields,
@@ -2241,7 +2273,7 @@ def generate_sbom_and_create_components(
         try:
             image = Image.objects.get(uuid=image_uuid)
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             _sync_repository_tag_processing_statuses(
                 list(image.repository_tags.values_list('pk', flat=True))
             )
@@ -2742,8 +2774,10 @@ def parse_sbom_and_create_components(image_uuid: str, scan_run_uuid: str | None 
             'component_versions__vulnerabilities'
         ).get(uuid=image_uuid)
         logger.info(f"Found image: {image.name} (digest: {image.digest})")
-        
-        if not image.sbom_data:
+
+        from .services.scan_artifacts import load_image_report
+        sbom_data = load_image_report(image, 'sbom')
+        if not sbom_data:
             logger.warning(f"No SBOM data found for image {image_uuid}")
             image.scan_status = 'error'
             image.save(update_fields=['scan_status', 'updated_at'])
@@ -2781,7 +2815,7 @@ def parse_sbom_and_create_components(image_uuid: str, scan_run_uuid: str | None 
         components_created = 0
         versions_created = 0
         components_updated = 0
-        artifacts = image.sbom_data.get('artifacts', [])
+        artifacts = sbom_data.get('artifacts', [])
         total_artifacts = len(artifacts)
 
         logger.info(f"Found {total_artifacts} artifacts in SBOM")
@@ -2971,6 +3005,7 @@ def parse_sbom_and_create_components(image_uuid: str, scan_run_uuid: str | None 
                         for data in component_data.values()
                         for version_data in data['versions'].values()
                     ],
+                    sbom_data=sbom_data,
                 )
                 if lineage_update_fields:
                     image.save(update_fields=lineage_update_fields + ['updated_at'])
@@ -2978,7 +3013,8 @@ def parse_sbom_and_create_components(image_uuid: str, scan_run_uuid: str | None 
             batch_time = time.time() - batch_start_time
             logger.info(f"Completed batch {current_batch}/{total_batches} in {batch_time:.2f} seconds")
 
-        context_summary = _upsert_image_component_version_contexts(image)
+        context_summary = _upsert_image_component_version_contexts(image, sbom_data=sbom_data)
+        del sbom_data, artifacts
         logger.info(
             "Updated image component contexts for %s: created=%s updated=%s deleted=%s",
             image_uuid,
@@ -3183,10 +3219,14 @@ def _schedule_vulnerability_enrichment(vulnerabilities) -> list[str]:
 
 
 @celery_app.task(name="Process Grype Scan Results")
-def process_grype_scan_results(image_uuid: str, scan_results: dict, scan_run_uuid: str | None = None):
+def process_grype_scan_results(image_uuid: str, scan_results: dict | None = None, scan_run_uuid: str | None = None):
     """
     Process Grype scan results for an image and update the database with vulnerability information.
     Optimized for bulk operations and safe parallel execution.
+
+    ``scan_results`` may be omitted, in which case the image's current stored Grype
+    report is loaded (core.services.scan_artifacts). Callers should omit it: Grype
+    reports run to tens of megabytes and must not travel through the broker.
     """
     from .models import Image, Component, ComponentVersion, Vulnerability, ComponentVersionVulnerability, VulnerabilityDetails, ComponentLocation
     from .services.purl import component_identity
@@ -3201,229 +3241,54 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict, scan_run_uui
             from .services.scans import renew_scan_lease
             renew_scan_lease(scan_run_uuid)
         image = Image.objects.get(uuid=image_uuid)
+        results_passed = scan_results is not None
+        if not results_passed:
+            from .services.scan_artifacts import load_image_report
+            scan_results = load_image_report(image, 'grype')
+        if not scan_results:
+            raise ValueError(f"No Grype results stored for image {image_uuid}")
         matches = scan_results.get('matches', [])
         eol_update_fields = _apply_image_os_eol_fields(image, grype_data=scan_results)
 
-        # Collect unique names/versions/ids
-        component_names = set()
-        component_versions_set = set()
-        vuln_ids = set()
-        for match in matches:
-            artifact = match.get('artifact', {})
-            component_name = artifact.get('name')
-            component_version = artifact.get('version')
-            if component_name:
-                component_names.add(component_name)
-            if component_name and component_version:
-                component_versions_set.add((component_name, component_version))
-            vulnerability_data = match.get('vulnerability', {})
-            vuln_id = vulnerability_data.get('id', '')
-            if vuln_id:
-                vuln_ids.add(vuln_id)
-
-        # Bulk create Components with optimized query
-        existing_components = {c.name: c for c in Component.objects.filter(name__in=component_names)}
-        new_components = [Component(name=name) for name in component_names if name not in existing_components]
-        if new_components:
-            Component.objects.bulk_create(new_components, ignore_conflicts=True)
-            # Refresh cache only if new components were created
-            existing_components.update({c.name: c for c in Component.objects.filter(
-                name__in=[nc.name for nc in new_components]
-            )})
-
-        # Bulk create Vulnerabilities with optimized query
-        existing_vulns = {v.vulnerability_id: v for v in Vulnerability.objects.filter(vulnerability_id__in=vuln_ids)}
-        new_vulnerability_ids = [vid for vid in vuln_ids if vid not in existing_vulns]
-        new_vulns = [Vulnerability(vulnerability_id=vid) for vid in new_vulnerability_ids]
-        if new_vulns:
-            Vulnerability.objects.bulk_create(new_vulns, ignore_conflicts=True)
-            # Refresh cache only if new vulnerabilities were created
-            existing_vulns.update({v.vulnerability_id: v for v in Vulnerability.objects.filter(
-                vulnerability_id__in=[nv.vulnerability_id for nv in new_vulns]
-            )})
+        from .services.grype_processing import apply_grype_matches_with_retry, structural_fingerprint
+        fingerprint = structural_fingerprint(matches)
+        structural = image.grype_fingerprint != fingerprint
+        applied = apply_grype_matches_with_retry(image, matches, structural=structural)
+        existing_vulns = applied['vulnerabilities']
+        if applied['new_vulnerabilities']:
             # Queue only after rows are visible in the database. Routing sends
             # this work to the isolated enrichment worker, so image scanning is
             # not blocked by external CVE/KEV/EPSS sources.
-            _schedule_vulnerability_enrichment([
-                existing_vulns[vulnerability_id]
-                for vulnerability_id in new_vulnerability_ids
-                if vulnerability_id in existing_vulns
-            ])
+            _schedule_vulnerability_enrichment(applied['new_vulnerabilities'])
+        if not applied['structural']:
+            logger.info(f"Grype matches for image {image_uuid} unchanged; refreshed vulnerability and fix data only")
 
-        # Bulk create ComponentVersions with optimized query
-        existing_versions = {(cv.component.name, cv.version): cv for cv in ComponentVersion.objects.filter(
-            component__name__in=component_names,
-            version__in=[v for _, v in component_versions_set]
-        ).select_related('component')}
-        new_versions = [
-            ComponentVersion(component=existing_components[name], version=version)
-            for (name, version) in component_versions_set if (name, version) not in existing_versions
-        ]
-        if new_versions:
-            ComponentVersion.objects.bulk_create(new_versions, ignore_conflicts=True)
-            # Refresh cache only if new versions were created
-            existing_versions.update({(cv.component.name, cv.version): cv for cv in ComponentVersion.objects.filter(
-                component__name__in=[nv.component.name for nv in new_versions],
-                version__in=[nv.version for nv in new_versions]
-            ).select_related('component')})
-
-        # Pre-load component versions already linked to this image to avoid per-match EXISTS queries
-        _linked_cv_pks = set(image.component_versions.values_list('pk', flat=True))
-
-        # Process each match
-        for match in matches:
-            vulnerability_data = match.get('vulnerability', {})
-            vuln_id = vulnerability_data.get('id', '')
-            severity = vulnerability_data.get('severity', 'UNKNOWN').upper()
-            if severity not in {'CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'NEGLIGIBLE', 'UNKNOWN'}:
-                severity = 'UNKNOWN'
-            description = vulnerability_data.get('description', '')
-            vuln_type = 'CVE'
-            if vuln_id.startswith('GHSA-'):
-                vuln_type = 'GHSA'
-            elif vuln_id.startswith('RUSTSEC-'):
-                vuln_type = 'RUSTSEC'
-            elif vuln_id.startswith('PYSEC-'):
-                vuln_type = 'PYSEC'
-            elif vuln_id.startswith('NPM-'):
-                vuln_type = 'NPM'
-            epss_score = 0.0
-            epss_data = vulnerability_data.get('epss', [])
-            if isinstance(epss_data, list) and epss_data:
-                epss_score = epss_data[0].get('epss', 0.0)
-            elif isinstance(epss_data, (int, float)):
-                epss_score = float(epss_data)
-
-            # Get or create vulnerability (safe for parallel)
-            vulnerability, _ = Vulnerability.objects.get_or_create(
-                vulnerability_id=vuln_id,
-                defaults={
-                    'vulnerability_type': vuln_type,
-                    'severity': severity,
-                    'description': description,
-                    'epss': epss_score
-                }
-            )
-            # Update fields if needed
-            updated = False
-            if vulnerability.severity != severity:
-                vulnerability.severity = severity
-                updated = True
-            if vulnerability.description != description:
-                vulnerability.description = description
-                updated = True
-            if vulnerability.epss != epss_score:
-                vulnerability.epss = epss_score
-                updated = True
-            if updated:
-                vulnerability.save()
-
-            artifact = match.get('artifact', {})
-            component_name = artifact.get('name')
-            component_type = artifact.get('type', 'unknown')
-            component_version = artifact.get('version')
-            purl = artifact.get('purl')
-            cpes = artifact.get('cpes', [])
-            locations = artifact.get('locations', [])
-
-            if component_name and component_version:
-                # Get or create component (safe for parallel)
-                identity = component_identity(purl, component_type, component_name)
-                component = Component.objects.filter(identity=identity).order_by('created_at').first()
-                if component is None:
-                    component = Component.objects.create(
-                        identity=identity, name=component_name, type=component_type,
-                    )
-                # Update type if needed
-                if component.type == 'unknown' and component_type != 'unknown':
-                    component.type = component_type
-                    component.save()
-                # Get or create component version (safe for parallel)
-                component_version_obj, _ = ComponentVersion.objects.get_or_create(
-                    version=component_version,
-                    component=component,
-                    defaults={'purl': purl, 'cpes': cpes}
-                )
-                # Update purl/cpes if needed
-                updated = False
-                if purl and not component_version_obj.purl:
-                    component_version_obj.purl = purl
-                    updated = True
-                if cpes and not component_version_obj.cpes:
-                    component_version_obj.cpes = cpes
-                    updated = True
-                if updated:
-                    component_version_obj.save()
-
-                fix_metadata = _determine_fix_metadata(component_version_obj, vulnerability_data)
-
-                # Link image to component version (use in-memory set to skip DB check)
-                if component_version_obj.pk not in _linked_cv_pks:
-                    component_version_obj.images.add(image)
-                    _linked_cv_pks.add(component_version_obj.pk)
-                    logger.info(f"Linked component version {component_version} to image {image.name}")
-                
-                # Process component locations
-                for location in locations:
-                    path = location.get('path', '')
-                    layer_id = location.get('layerID', '')
-                    access_path = location.get('accessPath', '')
-                    annotations = location.get('annotations', {})
-                    
-                    # Determine evidence type from annotations
-                    evidence_type = 'unknown'
-                    if annotations:
-                        evidence = annotations.get('evidence', '')
-                        if evidence == 'primary':
-                            evidence_type = 'primary'
-                        elif evidence == 'supporting':
-                            evidence_type = 'supporting'
-                    
-                    # Create or update component location
-                    ComponentLocation.objects.get_or_create(
-                        component_version=component_version_obj,
-                        image=image,
-                        path=path,
-                        defaults={
-                            'layer_id': layer_id,
-                            'access_path': access_path,
-                            'evidence_type': evidence_type,
-                            'annotations': annotations
-                        }
-                    )
-                
-                # Get or create CVV (safe for parallel)
-                cvv, _ = ComponentVersionVulnerability.objects.get_or_create(
-                    component_version=component_version_obj,
-                    vulnerability=vulnerability,
-                    defaults=fix_metadata,
-                )
-                # Update fix info if needed
-                if not _:
-                    updated = False
-                    for field_name, field_value in fix_metadata.items():
-                        if getattr(cvv, field_name) != field_value:
-                            setattr(cvv, field_name, field_value)
-                            updated = True
-                    if updated:
-                        cvv.save(update_fields=['fixable', 'fix', 'fix_state', 'fix_status', 'fix_versions', 'updated_at'])
+        from .services.threat_intel_index import grype_db_built, record_vulnerability_aliases
+        record_vulnerability_aliases(matches, existing_vulns)
 
         # Set status to success only after all matches are processed
         from .utils.image_vulnerability_summary import build_grype_vulnerability_summary
         image.vulnerability_summary = build_grype_vulnerability_summary(scan_results)
         image.scan_status = 'success'
-        image.grype_data = scan_results
-        image.save(update_fields=[
-            'scan_status', 'grype_data', 'vulnerability_summary',
+        image.grype_db_built = grype_db_built(scan_results)
+        image.grype_fingerprint = fingerprint
+        update_fields = [
+            'scan_status', 'grype_db_built', 'grype_fingerprint', 'vulnerability_summary',
             *eol_update_fields, 'updated_at',
-        ])
-        if scan_run_uuid:
-            from .services.scans import store_raw_artifact
+        ]
+        if results_passed:
+            # The report came with the call; when loaded from the image it is already stored.
             from .models import ScanRun
-            store_raw_artifact(image, 'grype', scan_results, scan_run=ScanRun.objects.get(pk=scan_run_uuid))
+            from .services.scan_artifacts import store_image_report
+            scan_run = ScanRun.objects.filter(pk=scan_run_uuid).first() if scan_run_uuid else None
+            store_image_report(image, 'grype', scan_results, scan_run=scan_run)
+            update_fields.append('grype_artifact')
+        image.save(update_fields=update_fields)
+        if scan_run_uuid:
             _finish_scan_run(scan_run_uuid, source_image=image)
         related_tag_ids = _propagate_image_completion_to_equivalent_images(image)
         _sync_repository_tag_processing_statuses(related_tag_ids)
+        _prune_image_artifacts_quietly(image.pk)
         logger.info(f"Successfully processed Grype scan results for image {image_uuid}")
         logger.info(f"Total matches processed: {len(matches)}")
         # Calculate summary statistics
@@ -3467,7 +3332,7 @@ def process_grype_scan_results(image_uuid: str, scan_results: dict, scan_run_uui
         try:
             image = Image.objects.get(uuid=image_uuid)
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             _sync_repository_tag_processing_statuses(
                 list(image.repository_tags.values_list('pk', flat=True))
             )
@@ -3506,15 +3371,16 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
         
         # Allow the normal Syft -> Parse SBOM -> Grype pipeline to continue while the image
         # is already marked in_process; only skip if another Grype run has already produced data.
-        if image.scan_status == 'in_process' and image.grype_data:
+        if image.scan_status == 'in_process' and image.grype_artifact_id:
             logger.warning(f"Image {image_uuid} is already being scanned")
             return {"status": "skipped", "reason": "already in process"}
 
-        # Check if we have SBOM data
-        if not image.sbom_data:
+        from .services.scan_artifacts import current_report_artifact, store_image_report, write_artifact_to_path
+        sbom_artifact = current_report_artifact(image, 'sbom')
+        if sbom_artifact is None:
             logger.error(f"No SBOM data found for image {image_uuid}")
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             _sync_repository_tag_processing_statuses(
                 list(image.repository_tags.values_list('pk', flat=True))
             )
@@ -3523,9 +3389,8 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
                 "error": "No SBOM data found"
             }
 
-        # Update status to in_process
         image.scan_status = 'in_process'
-        image.save()
+        image.save(update_fields=['scan_status', 'updated_at'])
 
         # Create temporary files for SBOM and Grype results
         with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as sbom_file, \
@@ -3534,9 +3399,8 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
             grype_file_path = grype_file.name
 
         try:
-            # Save SBOM data to temporary file
-            with open(sbom_file_path, 'w') as f:
-                json.dump(image.sbom_data, f)
+            # Streamed from storage: the SBOM is not parsed here.
+            write_artifact_to_path(sbom_artifact, sbom_file_path)
 
             # Run Grype scan on SBOM file
             logger.info(f"Running Grype scan on SBOM for image {image_uuid}")
@@ -3553,15 +3417,20 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
 
             # Save Grype results to image (but don't set status to success yet)
             # Status will be set to 'success' in process_grype_scan_results after vulnerabilities are processed
+            from .models import ScanRun
             from .utils.image_vulnerability_summary import build_grype_vulnerability_summary
-            image.grype_data = grype_results
+            scan_run = ScanRun.objects.filter(pk=scan_run_uuid).first() if scan_run_uuid else None
+            store_image_report(image, 'grype', grype_results, scan_run=scan_run)
             image.vulnerability_summary = build_grype_vulnerability_summary(grype_results)
+            del grype_results
             image.scan_status = 'in_process'  # Keep as in_process until vulnerabilities are processed
-            image.save()
+            image.save(update_fields=['grype_artifact', 'vulnerability_summary', 'scan_status', 'updated_at'])
             logger.info(f"Saved Grype results for image {image_uuid}")
 
             # Process Grype results (this will set status to 'success' when done)
-            process_grype_scan_results.delay(str(image_uuid), grype_results, scan_run_uuid)
+            # Pass only the UUID: the report is already in storage, and a
+            # multi-megabyte broker message per scan exhausts Redis during bulk rescans.
+            process_grype_scan_results.delay(str(image_uuid), None, scan_run_uuid)
             
             logger.info(f"Successfully scanned image {image_uuid} with Grype")
             return {
@@ -3592,7 +3461,7 @@ def scan_image_with_grype(self, image_uuid: str, scan_run_uuid: str | None = Non
         try:
             image = Image.objects.get(uuid=image_uuid)
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             _sync_repository_tag_processing_statuses(
                 list(image.repository_tags.values_list('pk', flat=True))
             )
@@ -3628,8 +3497,7 @@ def rescan_all_images_with_sbom():
         # Stale pending/in_process images (lost broker message) are included.
         from .services.scans import live_active_images
         images_with_sbom = Image.objects.filter(
-            Q(sbom_data__isnull=False) &
-            ~Q(sbom_data={})
+            Q(sbom_artifact__isnull=False)
         )
         images = images_with_sbom.exclude(
             uuid__in=live_active_images(images_with_sbom).values('uuid')
@@ -3696,7 +3564,246 @@ def rescan_all_images_with_sbom():
         }
 
 
-@celery_app.task(name="Monitor Mass Rescan Progress") 
+CURRENT_IMAGES_DEFAULT_POLICY = {
+    'selection_mode': 'latest_per_release_line',
+    'release_line_depth': 2,
+    'release_lines_limit': 2,
+    'include_prerelease': False,
+    'scan_latest_alias': False,
+}
+_SELECTION_POLICY_KEYS = tuple(CURRENT_IMAGES_DEFAULT_POLICY)
+
+
+def _nightly_selection_policy():
+    """The tag-selection policy of the enabled periodic repository scan, if any."""
+    import json
+    from django_celery_beat.models import PeriodicTask
+
+    policy = dict(CURRENT_IMAGES_DEFAULT_POLICY)
+    periodic = (
+        PeriodicTask.objects.filter(task='Periodic Repository Scan', enabled=True)
+        .order_by('id').first()
+    )
+    if periodic is None:
+        return policy
+    try:
+        kwargs = json.loads(periodic.kwargs or '{}')
+    except (TypeError, ValueError):
+        return policy
+    for key in _SELECTION_POLICY_KEYS:
+        if key in kwargs:
+            policy[key] = kwargs[key]
+    return policy
+
+
+def _current_image_ids(policy):
+    """Images on the tags the repository scan currently selects, per enabled repository.
+
+    This is the set worth re-matching against a fresh vulnerability database:
+    the newest tag of each tracked release line, including charts that have not
+    published anything new for months (their third-party images still run).
+    """
+    from .models import Image, Repository, RepositoryTag
+
+    image_ids = set()
+    repositories = Repository.objects.filter(status=True).only('uuid', 'repository_type')
+    for repository in repositories:
+        tags = list(
+            RepositoryTag.objects.filter(repository=repository).values_list('tag', flat=True)
+        )
+        selected = _select_tags_for_scan(
+            tags,
+            selection_mode=policy['selection_mode'],
+            release_line_depth=policy['release_line_depth'],
+            release_lines_limit=policy['release_lines_limit'],
+            include_prerelease=policy['include_prerelease'],
+            scan_latest_alias=policy['scan_latest_alias'],
+            semver_prereleases=repository.repository_type == 'helm',
+        )
+        if not selected:
+            continue
+        image_ids.update(
+            Image.objects.filter(
+                repository_tags__repository=repository,
+                repository_tags__tag__in=selected,
+            ).values_list('uuid', flat=True)
+        )
+    return image_ids
+
+
+def _deployed_image_ids():
+    """Images recorded as deployed: attached to any Cluster or on a tag in any Release.
+
+    These are rescanned regardless of how old their release line is, because
+    what actually runs often lags the newest builds by several lines.
+    """
+    from .models import ClusterImage, Image
+
+    cluster_ids = set(ClusterImage.objects.values_list('image_id', flat=True))
+    release_ids = set(
+        Image.objects.filter(repository_tags__releases__isnull=False).values_list('uuid', flat=True)
+    )
+    return cluster_ids | release_ids
+
+
+@celery_app.task(name="Rescan Current Images")
+def rescan_current_images(max_images: int | None = None, include_deployed: bool = True, **policy_overrides):
+    """Re-run Grype from the stored SBOM for every currently selected image.
+
+    Images are not pulled again: Grype re-matches the SBOM captured at scan
+    time against today's vulnerability database, so long-lived charts that
+    rarely publish (and the third-party images they ship) do not keep stale
+    findings. Tags are chosen with the same policy as the nightly repository
+    scan; keyword overrides (release_line_depth, release_lines_limit, ...)
+    adjust it. With ``include_deployed`` (default) images attached to a
+    Cluster or pinned by a Release are always included. Live scans are
+    skipped and the stalest images go first.
+    """
+    from django.db.models import Q
+    from .models import Image
+    from .services.scans import live_active_images
+
+    policy = _nightly_selection_policy()
+    for key, value in policy_overrides.items():
+        if key not in _SELECTION_POLICY_KEYS:
+            raise ValueError(f'unknown selection option: {key}')
+        policy[key] = value
+
+    scope = _current_image_ids(policy)
+    if include_deployed:
+        scope |= _deployed_image_ids()
+    candidates = Image.objects.filter(uuid__in=scope).filter(
+        Q(sbom_artifact__isnull=False)
+    )
+    images = candidates.exclude(
+        uuid__in=live_active_images(candidates).values('uuid')
+    ).order_by('updated_at')
+    if max_images is not None:
+        images = images[:max(int(max_images), 0)]
+
+    scheduled = 0
+    errors = 0
+    for image in images:
+        try:
+            scan_image_with_grype.apply_async(args=[str(image.uuid)])
+            scheduled += 1
+        except Exception as exc:
+            errors += 1
+            logger.error("Could not schedule Grype rescan for %s: %s", image.name, exc)
+
+    logger.info(
+        "Rescan Current Images: scheduled %s Grype rescans (%s errors) with policy %s",
+        scheduled, errors, policy,
+    )
+    return {
+        'status': 'success' if not errors else 'partial',
+        'task_name': 'Rescan Current Images',
+        'policy': policy,
+        'images_scheduled': scheduled,
+        'scheduling_errors': errors,
+        'timestamp': timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Backfill Threat Intel Index", time_limit=4 * 3600, soft_time_limit=4 * 3600 - 300)
+def backfill_threat_intel_index(only_missing: bool = True, chunk_size: int = 50):
+    """Fill vulnerability aliases and Grype DB build times from stored Grype reports.
+
+    New scans record both; this covers reports stored before they existed.
+    Reports are read from storage one image at a time; ``chunk_size`` only
+    bounds how many image ids are fetched per query.
+    """
+    from .models import Image
+    from .services.scan_artifacts import load_image_report
+    from .services.threat_intel_index import grype_db_built, record_vulnerability_aliases
+
+    images = Image.objects.filter(grype_artifact__isnull=False)
+    if only_missing:
+        images = images.filter(grype_db_built__isnull=True)
+    processed = aliases = 0
+    for image in images.only('pk', 'grype_artifact').order_by('pk').iterator(chunk_size=max(int(chunk_size), 1)):
+        report = load_image_report(image, 'grype')
+        if not isinstance(report, dict):
+            continue
+        matches = report.get('matches')
+        aliases += record_vulnerability_aliases(matches if isinstance(matches, list) else [])
+        built = grype_db_built(report)
+        del report, matches
+        if built:
+            Image.objects.filter(pk=image.pk).update(grype_db_built=built)
+        processed += 1
+    logger.info('Backfill Threat Intel Index: %s images, %s alias pairs offered', processed, aliases)
+    return {
+        'status': 'success',
+        'task_name': 'Backfill Threat Intel Index',
+        'images_processed': processed,
+        'alias_pairs_offered': aliases,
+        'timestamp': timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Rematch Images For Threat Intel", time_limit=3600, soft_time_limit=3300)
+def rematch_images_for_threat_intel(max_images: int | None = None, dry_run: bool = False):
+    """Re-run Grype on the current images that this week's unconfirmed intel may affect.
+
+    For each new KEV entry and supply-chain advisory HITrack has not confirmed,
+    finds current images that contain a named package and whose findings come
+    from a Grype DB built before the advisory, and re-matches them from the
+    stored SBOM (no image pull). See services.threat_intel_rematch.
+    """
+    from django.db.models import Q
+    from .services.scans import live_active_images
+    from .services.threat_intel_rematch import (
+        grype_package_names,
+        plan_threat_intel_rematch,
+        prepare_grype_db,
+    )
+    from .utils.threat_intel import current_images, get_dashboard_weekly_threat_intel
+
+    db_built = prepare_grype_db()
+    summary = get_dashboard_weekly_threat_intel(limit=None)
+    candidates = current_images().filter(Q(sbom_artifact__isnull=False))
+    candidates = candidates.exclude(uuid__in=live_active_images(candidates).values('uuid'))
+    image_ids, per_target = plan_threat_intel_rematch(
+        summary,
+        package_lookup=grype_package_names if db_built else (lambda _identifier: set()),
+        db_built=db_built,
+        images=candidates,
+    )
+    if max_images is not None:
+        image_ids = image_ids[:max(int(max_images), 0)]
+
+    scheduled = errors = 0
+    if not dry_run:
+        for image_id in image_ids:
+            try:
+                scan_image_with_grype.apply_async(args=[str(image_id)])
+                scheduled += 1
+            except Exception as exc:
+                errors += 1
+                logger.error('Could not schedule threat-intel re-match for %s: %s', image_id, exc)
+
+    affected = sorted((item for item in per_target if item['stale_images']), key=lambda item: -item['stale_images'])
+    logger.info(
+        'Rematch Images For Threat Intel: %s targets, %s with stale images, %s images %s (DB built %s)',
+        len(per_target), len(affected), len(image_ids), 'planned' if dry_run else 'scheduled', db_built,
+    )
+    return {
+        'status': 'success' if not errors else 'partial',
+        'task_name': 'Rematch Images For Threat Intel',
+        'grype_db_built': db_built.isoformat() if db_built else None,
+        'targets': len(per_target),
+        'targets_with_stale_images': len(affected),
+        'top_targets': affected[:25],
+        'images_selected': len(image_ids),
+        'images_scheduled': scheduled,
+        'scheduling_errors': errors,
+        'dry_run': dry_run,
+        'timestamp': timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Monitor Mass Rescan Progress")
 def monitor_mass_rescan_progress():
     """
     Monitor the progress of mass rescan by checking scan_status of images with SBOM.
@@ -3711,8 +3818,7 @@ def monitor_mass_rescan_progress():
     try:
         # Get stats on images with SBOM
         images_with_sbom = Image.objects.filter(
-            Q(sbom_data__isnull=False) & 
-            ~Q(sbom_data={})
+            Q(sbom_artifact__isnull=False)
         )
         
         total_count = images_with_sbom.count()
@@ -3840,14 +3946,25 @@ _RELEASE_VERSION_RE = re.compile(
     r'^(?P<v_prefix>v)?(?P<version>\d+(?:\.\d+)+|\d+)(?P<suffix>.*)$',
     re.IGNORECASE,
 )
+# A pre-release label must be a whole token (followed by its number, a
+# separator, build metadata or the end), so container variant suffixes such as
+# "-alpine" or "-bookworm" are not mistaken for "a"/"b" (alpha/beta) labels.
 _PRERELEASE_RE = re.compile(
-    r'(?:^|[-_.])(alpha|a|beta|b|rc|pre|preview|dev|snapshot)(?:[-_.]?(\d+))?',
+    r'(?:^|[-_.])(alpha|a|beta|b|rc|pre|preview|dev|snapshot)(?:[-_.]?(\d+))?(?=$|[-_.+])',
     re.IGNORECASE,
 )
 
 
-def _parse_release_tag(tag: str):
-    """Parse a release-like tag without treating bare build numbers as versions."""
+def _parse_release_tag(tag: str, semver_prereleases: bool = False):
+    """Parse a release-like tag without treating bare build numbers as versions.
+
+    ``semver_prereleases`` applies SemVer 2.0 semantics, which Helm chart
+    versions follow by specification: any ``-suffix`` marks a pre-release
+    (branch builds such as ``11.2.3900-FEAT-1974``, ``21.31.22-coverage``,
+    ``1.0.3-SNAPSHOT``) while ``+build`` metadata does not. Container tags are
+    not SemVer (``17-alpine`` is a release), so the default keeps the
+    historical label-based detection.
+    """
     normalized = str(tag or '').strip()
     match = _RELEASE_VERSION_RE.match(normalized)
     if not match:
@@ -3860,7 +3977,9 @@ def _parse_release_tag(tag: str):
     version = tuple(int(part) for part in version_text.split('.'))
     suffix = match.group('suffix') or ''
     prerelease_match = _PRERELEASE_RE.search(suffix)
-    prerelease = prerelease_match is not None
+    prerelease = prerelease_match is not None or (
+        semver_prereleases and suffix.split('+', 1)[0] != ''
+    )
     prerelease_rank = 3
     prerelease_number = 0
     if prerelease_match:
@@ -3888,8 +4007,13 @@ def _select_tags_for_scan(
     release_lines_limit=None,
     include_prerelease=False,
     scan_latest_alias=False,
+    semver_prereleases=False,
 ):
-    """Select registry tags according to a global periodic-scan policy."""
+    """Select registry tags according to a global periodic-scan policy.
+
+    Pass ``semver_prereleases=True`` for Helm chart versions (see
+    ``_parse_release_tag``).
+    """
     tags = [str(tag).strip() for tag in tags if str(tag or '').strip()]
     if not tags:
         return []
@@ -3920,7 +4044,7 @@ def _select_tags_for_scan(
     for position, tag in enumerate(tags):
         if tag.lower() == 'latest':
             continue
-        parsed = _parse_release_tag(tag)
+        parsed = _parse_release_tag(tag, semver_prereleases=semver_prereleases)
         if not parsed or (parsed['prerelease'] and not include_prerelease):
             continue
         padded_version = parsed['version'] + (0,) * max(0, depth - len(parsed['version']))
@@ -4019,7 +4143,7 @@ def scan_repository_tags(
         all_tag_tuples = []  # (tag_name, image_path or None)
         jfrog_new_style = registry.provider == 'jfrog' and repository.repo_key
 
-        def select_tags(tags):
+        def select_tags(tags, semver_prereleases=False):
             return _select_tags_for_scan(
                 tags,
                 selection_mode=effective_selection_mode,
@@ -4027,6 +4151,7 @@ def scan_repository_tags(
                 release_lines_limit=release_lines_limit,
                 include_prerelease=include_prerelease,
                 scan_latest_alias=scan_latest_alias,
+                semver_prereleases=semver_prereleases,
             )
 
         if registry.provider == 'jfrog' and jfrog_new_style:
@@ -4045,7 +4170,10 @@ def scan_repository_tags(
                 # Filter for this specific chart only
                 helm_entries = [(ver, chart) for ver, chart in helm_entries if chart == image_name]
                 if limited_selection and helm_entries:
-                    selected_versions = set(select_tags([version for version, _ in helm_entries]))
+                    selected_versions = set(select_tags(
+                        [version for version, _ in helm_entries],
+                        semver_prereleases=True,
+                    ))
                     helm_entries = [
                         (version, image_name)
                         for version, _ in helm_entries
@@ -4090,7 +4218,7 @@ def scan_repository_tags(
                     helm_entries = [
                         (version, chart)
                         for chart, versions in entries_by_chart.items()
-                        for version in select_tags(versions)
+                        for version in select_tags(versions, semver_prereleases=True)
                     ]
                 all_tag_tuples = [(ver, chart) for ver, chart in helm_entries]
                 logger.info(f"Found {len(all_tag_tuples)} Helm chart versions in {repository.name}" + (f" ({effective_selection_mode})" if limited_selection else ""))
@@ -4772,8 +4900,13 @@ def sync_single_jfrog_registry(
     catalog_page_size: int = 500,
     max_projects_per_repo_key: int | None = None,
     batch_size: int = 500,
+    repo_keys: list[str] | None = None,
+    activate_new_package_types: list[str] | None = None,
 ):
-    """Discover and persist applications for one JFrog registry."""
+    """Discover and persist applications for one JFrog registry.
+
+    ``repo_keys`` limits discovery to those Artifactory repository keys.
+    """
     from .models import ContainerRegistry
     from .services.jfrog_discovery import sync_jfrog_registry_repositories
 
@@ -4817,6 +4950,8 @@ def sync_single_jfrog_registry(
             catalog_page_size=catalog_page_size,
             max_projects_per_repo_key=max_projects_per_repo_key,
             batch_size=batch_size,
+            repo_keys=repo_keys,
+            activate_new_package_types=activate_new_package_types,
         )
         result['task_name'] = 'Sync Single JFrog Registry'
         result['timestamp'] = timezone.now().isoformat()
@@ -4843,9 +4978,18 @@ def sync_jfrog_repositories(
     catalog_page_size: int = 500,
     max_projects_per_repo_key: int | None = None,
     batch_size: int = 500,
+    repo_keys: list[str] | None = None,
+    only_tracked_keys: bool = False,
+    activate_new_package_types: list[str] | None = None,
 ):
-    """Queue one independent discovery job for every selected JFrog registry."""
-    from .models import ContainerRegistry
+    """Queue one independent discovery job for every selected JFrog registry.
+
+    ``only_tracked_keys`` (used by the scheduled sync) limits each registry to
+    the Artifactory repository keys HITrack already tracks for it, so new
+    projects inside those keys are picked up while unrelated keys on the
+    instance are never activated. An explicit ``repo_keys`` list wins.
+    """
+    from .models import ContainerRegistry, Repository
     from .services.jfrog_discovery import validate_discovery_options
 
     options = validate_discovery_options(
@@ -4870,12 +5014,32 @@ def sync_jfrog_repositories(
         'max_projects_per_repo_key': options['max_projects_per_repo_key'],
         'batch_size': options['batch_size'],
     }
+    if activate_new_package_types is not None:
+        child_kwargs['activate_new_package_types'] = list(activate_new_package_types)
     results = []
     for registry in registries:
+        registry_kwargs = dict(child_kwargs)
+        if repo_keys is not None:
+            registry_kwargs['repo_keys'] = list(repo_keys)
+        elif only_tracked_keys:
+            tracked = sorted(
+                key for key in Repository.objects.filter(container_registry=registry)
+                .exclude(repo_key='').values_list('repo_key', flat=True).distinct()
+                if key
+            )
+            if not tracked:
+                results.append({
+                    'registry': registry.name,
+                    'registry_uuid': str(registry.uuid),
+                    'status': 'skipped',
+                    'reason': 'no tracked repository keys',
+                })
+                continue
+            registry_kwargs['repo_keys'] = tracked
         try:
             async_result = sync_single_jfrog_registry.apply_async(
                 args=[str(registry.uuid)],
-                kwargs=child_kwargs,
+                kwargs=registry_kwargs,
             )
             results.append({
                 'registry': registry.name,
@@ -4957,6 +5121,7 @@ def backfill_image_lineage_fields(batch_size: int = 200):
         for image in images:
             summary['total_images_seen'] += 1
             purls = [component_version.purl for component_version in image.component_versions.all()]
+            # Loads this image's SBOM from storage; it is released before the next image.
             update_fields = _apply_image_lineage_fields(image, component_version_purls=purls)
 
             if image.lineage_source == 'sbom_distro':
@@ -5016,6 +5181,7 @@ def backfill_image_lineage_fields(batch_size: int = 200):
 def backfill_image_sbom_security_metadata(batch_size: int = 100):
     from django.db.models import Prefetch
     from .models import ComponentVersion, Image
+    from .services.scan_artifacts import load_image_report
 
     component_versions_prefetch = Prefetch(
         'component_versions',
@@ -5051,10 +5217,13 @@ def backfill_image_sbom_security_metadata(batch_size: int = 100):
         for image in images:
             summary['total_images_seen'] += 1
 
+            # Reports are loaded per image so a batch never holds more than one SBOM.
+            sbom_data = load_image_report(image, 'sbom')
             update_fields = []
             update_fields.extend(_apply_image_lineage_fields(
                 image,
                 component_version_purls=[component_version.purl for component_version in image.component_versions.all()],
+                sbom_data=sbom_data,
             ))
             update_fields.extend(_apply_image_os_eol_fields(image))
 
@@ -5069,7 +5238,8 @@ def backfill_image_sbom_security_metadata(batch_size: int = 100):
                 image.updated_at = now
                 images_to_update.append(image)
 
-            context_summary = _upsert_image_component_version_contexts(image)
+            context_summary = _upsert_image_component_version_contexts(image, sbom_data=sbom_data)
+            del sbom_data
             summary['contexts_created'] += context_summary['contexts_created']
             summary['contexts_updated'] += context_summary['contexts_updated']
             summary['contexts_deleted'] += context_summary['contexts_deleted']
@@ -6322,7 +6492,7 @@ def performance_monitor():
             'total_components': Component.objects.count(),
             'total_vulnerabilities': Vulnerability.objects.count(),
             'total_repositories': Repository.objects.count(),
-            'images_with_sbom': Image.objects.filter(sbom_data__isnull=False).exclude(sbom_data={}).count(),
+            'images_with_sbom': Image.objects.filter(sbom_artifact__isnull=False).count(),
             'images_scanned': Image.objects.filter(scan_status='success').count(),
             'images_in_process': Image.objects.filter(scan_status='in_process').count(),
             'images_with_errors': Image.objects.filter(scan_status='error').count(),
@@ -6432,12 +6602,16 @@ def recalculate_vulnerability_fix_availability():
     cvvs_updated = 0
 
     try:
-        images_qs = Image.objects.filter(grype_data__isnull=False).only('pk', 'uuid', 'grype_data')
+        from .services.scan_artifacts import load_image_report
+
+        images_qs = Image.objects.filter(grype_artifact__isnull=False).only('pk', 'uuid', 'grype_artifact')
         total_images = images_qs.count()
 
+        # One report in memory at a time: each is loaded from storage per image.
         for image in images_qs.iterator(chunk_size=50):
             images_processed += 1
-            grype_data = image.grype_data if isinstance(image.grype_data, dict) else {}
+            grype_data = load_image_report(image, 'grype')
+            grype_data = grype_data if isinstance(grype_data, dict) else {}
             matches = grype_data.get('matches', [])
             if not isinstance(matches, list) or not matches:
                 images_without_grype_matches += 1
@@ -6595,6 +6769,43 @@ def collect_weekly_threat_intel_snapshot(retention_days: int = 90, limit: int | 
         },
         "processing_time": processing_time,
         "timestamp": timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Prune Scan Artifacts", time_limit=3600, soft_time_limit=3300)
+def prune_scan_artifacts(keep: int | None = None):
+    """Delete superseded stored scanner reports (files and rows).
+
+    Keeps the newest ``keep`` (default ``SCAN_ARTIFACT_RETENTION``) per image
+    and kind, plus whatever each image's current results came from.
+    """
+    from .services.scan_artifacts import prune_superseded_artifacts
+
+    summary = prune_superseded_artifacts(keep=keep)
+    logger.info(
+        "Prune Scan Artifacts: %s artifacts deleted across %s images",
+        summary['artifacts_deleted'], summary['images_checked'],
+    )
+    return {
+        'status': 'success',
+        'task_name': 'Prune Scan Artifacts',
+        **summary,
+        'timestamp': timezone.now().isoformat(),
+    }
+
+
+@celery_app.task(name="Refresh Dashboard Analytics", time_limit=900, soft_time_limit=840)
+def refresh_dashboard_analytics_task():
+    """Precompute the dashboard risk rankings and fixability analytics."""
+    from .services.dashboard_analytics import refresh_dashboard_analytics
+
+    started = time.time()
+    payload = refresh_dashboard_analytics()
+    return {
+        'status': 'success',
+        'task_name': 'Refresh Dashboard Analytics',
+        'generated_at': payload['analytics_generated_at'],
+        'processing_time': round(time.time() - started, 1),
     }
 
 

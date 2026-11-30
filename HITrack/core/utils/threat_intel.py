@@ -1,16 +1,60 @@
 from datetime import date, datetime, timedelta
-from typing import Dict
+from typing import Dict, List
 from collections import defaultdict
 import logging
+import re
 
 from django.db.models import Exists, OuterRef
 from django.db.models.functions import Upper
 from django.utils import timezone
 
-from core.models import ComponentVersionVulnerability, Image, RepositoryTag, ThreatIntelSnapshot, Vulnerability
+from core.models import (
+    ClusterImage,
+    ComponentVersionVulnerability,
+    Image,
+    RepositoryTag,
+    ThreatIntelSnapshot,
+    Vulnerability,
+    VulnerabilityAlias,
+)
+from core.utils.advisory_packages import (
+    find_packages_in_images,
+    is_vendor_rebuild_ecosystem,
+    osv_affected_versions,
+    parse_advisory_packages,
+)
 from core.utils.vulnerability_sources import VulnerabilityDataCollector
 
 logger = logging.getLogger(__name__)
+
+EMPTY_HITRACK_MATCH = {
+    'repository_count': 0,
+    'repositories': [],
+    'tag_count': 0,
+    'tags': [],
+    'image_count': 0,
+    'images': [],
+    'component_count': 0,
+    'components': [],
+}
+
+
+def current_images():
+    """Images that count as present: on a repository tag or in a cluster inventory."""
+    return Image.objects.filter(
+        Exists(Image.repository_tags.through.objects.filter(image_id=OuterRef('pk')))
+        | Exists(ClusterImage.objects.filter(image_id=OuterRef('pk')))
+    )
+
+
+def _present_in_current_images():
+    """Exists() for a Vulnerability row: linked to a component in a current image."""
+    return Exists(
+        ComponentVersionVulnerability.objects.filter(
+            vulnerability=OuterRef('pk'),
+            component_version__images__in=current_images().values('pk'),
+        )
+    )
 
 
 def get_current_week_period():
@@ -96,9 +140,8 @@ def _build_hitrack_location_preview(vulnerability_queryset) -> Dict[int, Dict]:
             if tag_label:
                 tags_map[vulnerability_id].add(tag_label)
 
-    image_rows = Image.objects.filter(
+    image_rows = current_images().filter(
         component_versions__componentversionvulnerability__vulnerability_id__in=vulnerability_ids,
-        repository_tags__isnull=False,
     ).values(
         'component_versions__componentversionvulnerability__vulnerability_id',
         'name',
@@ -112,7 +155,7 @@ def _build_hitrack_location_preview(vulnerability_queryset) -> Dict[int, Dict]:
 
     component_rows = ComponentVersionVulnerability.objects.filter(
         vulnerability_id__in=vulnerability_ids,
-        component_version__images__repository_tags__isnull=False,
+        component_version__images__in=current_images().values('pk'),
     ).values(
         'vulnerability_id',
         'component_version__uuid',
@@ -171,6 +214,13 @@ def _build_hitrack_location_preview(vulnerability_queryset) -> Dict[int, Dict]:
 
 
 def _build_vulnerability_presence_map(identifiers) -> Dict[str, Dict]:
+    """Map each requested identifier to the best matching HITrack vulnerability.
+
+    An identifier matches a vulnerability by its own ID or by one of its
+    aliases (e.g. a KEV CVE that Grype reported as the GitHub advisory). When
+    several vulnerabilities match, one present in a current image wins, then a
+    direct ID match over an alias.
+    """
     normalized_identifiers = {
         normalized
         for normalized in (_normalize_vulnerability_identifier(identifier) for identifier in identifiers)
@@ -179,38 +229,47 @@ def _build_vulnerability_presence_map(identifiers) -> Dict[str, Dict]:
     if not normalized_identifiers:
         return {}
 
-    queryset = Vulnerability.objects.annotate(
-        normalized_vulnerability_id=Upper('vulnerability_id'),
-    ).filter(
-        normalized_vulnerability_id__in=normalized_identifiers,
-    ).annotate(
-        currently_present=Exists(
-            ComponentVersionVulnerability.objects.filter(
-                vulnerability=OuterRef('pk'),
-                component_version__images__repository_tags__isnull=False,
-            )
-        )
-    ).only('uuid', 'vulnerability_id')
-    vulnerabilities = list(queryset)
+    direct_ids = set(
+        Vulnerability.objects.annotate(
+            normalized_vulnerability_id=Upper('vulnerability_id'),
+        ).filter(
+            normalized_vulnerability_id__in=normalized_identifiers,
+        ).values_list('pk', flat=True)
+    )
+    aliases_by_vulnerability = defaultdict(set)
+    for alias, vulnerability_pk in VulnerabilityAlias.objects.filter(
+        alias__in=normalized_identifiers,
+    ).values_list('alias', 'vulnerability_id'):
+        aliases_by_vulnerability[vulnerability_pk].add(alias)
+
+    vulnerabilities = list(
+        Vulnerability.objects.filter(
+            pk__in=direct_ids | set(aliases_by_vulnerability),
+        ).annotate(
+            currently_present=_present_in_current_images(),
+        ).only('uuid', 'vulnerability_id')
+    )
     location_preview_map = _build_hitrack_location_preview(vulnerabilities)
 
-    return {
-        vulnerability.vulnerability_id.upper(): {
+    candidates = defaultdict(list)
+    for vulnerability in vulnerabilities:
+        record = {
             'uuid': str(vulnerability.uuid),
             'vulnerability_id': vulnerability.vulnerability_id,
             'currently_present': bool(vulnerability.currently_present),
-            'hitrack_match': location_preview_map.get(vulnerability.pk, {
-                'repository_count': 0,
-                'repositories': [],
-                'tag_count': 0,
-                'tags': [],
-                'image_count': 0,
-                'images': [],
-                'component_count': 0,
-                'components': [],
-            }),
+            'via_alias': False,
+            'hitrack_match': location_preview_map.get(vulnerability.pk, dict(EMPTY_HITRACK_MATCH)),
         }
-        for vulnerability in vulnerabilities
+        own_id = vulnerability.vulnerability_id.upper()
+        if own_id in normalized_identifiers:
+            candidates[own_id].append(record)
+        for alias in aliases_by_vulnerability.get(vulnerability.pk, ()):
+            if alias != own_id:
+                candidates[alias].append({**record, 'via_alias': True})
+
+    return {
+        identifier: min(records, key=lambda item: (not item['currently_present'], item['via_alias'], item['vulnerability_id']))
+        for identifier, records in candidates.items()
     }
 
 
@@ -236,7 +295,39 @@ def _normalize_identifier_candidates(identifier_candidates):
     return normalized_candidates
 
 
-def _augment_entries_with_hitrack_presence(entries, identifier_resolver, total_count: int | None = None) -> Dict:
+# Distro advisory IDs that wrap a single CVE, e.g. ALPINE-CVE-2026-1234 or
+# UBUNTU-CVE-2026-1234. Multi-part vendor IDs (ROOT-OS-DEBIAN-12-CVE-...) do not match.
+_DISTRO_CVE_ID_RE = re.compile(r'^[A-Z][A-Z0-9]*-(CVE-\d{4}-\d{4,})$', re.IGNORECASE)
+
+
+def _supply_chain_identifiers(entry: Dict) -> List[Dict]:
+    candidates = [
+        {'identifier': entry.get('ghsa_id'), 'match_type': 'GHSA ID'},
+        {'identifier': entry.get('cve_id'), 'match_type': 'CVE ID'},
+        {'identifier': entry.get('osv_id'), 'match_type': 'OSV ID'},
+        *[{'identifier': alias, 'match_type': 'Alias'} for alias in (entry.get('aliases') or [])],
+        {'identifier': entry.get('advisory_id'), 'match_type': 'Advisory ID'},
+    ]
+    if not is_vendor_rebuild_ecosystem(entry.get('ecosystem')):
+        for value in (entry.get('osv_id'), entry.get('advisory_id'), *(entry.get('aliases') or [])):
+            found = _DISTRO_CVE_ID_RE.match(str(value or '').strip())
+            if found:
+                candidates.append({'identifier': found.group(1).upper(), 'match_type': 'CVE in advisory ID'})
+    return candidates
+
+
+def _augment_entries_with_hitrack_presence(
+    entries,
+    identifier_resolver,
+    total_count: int | None = None,
+    package_resolver=None,
+) -> Dict:
+    """Mark each feed entry with HITrack evidence.
+
+    Entries match a vulnerability by ID or alias. ``package_resolver`` (used for
+    malicious-package advisories, which scanners do not report) adds a match by
+    package name and ecosystem in current images.
+    """
     candidate_ids = []
     resolved_entry_ids = []
     for entry in entries:
@@ -245,25 +336,23 @@ def _augment_entries_with_hitrack_presence(entries, identifier_resolver, total_c
         candidate_ids.extend(identifier['identifier'] for identifier in resolved_identifiers)
 
     presence_map = _build_vulnerability_presence_map(candidate_ids)
-    relevant_count = 0
-    currently_present_count = 0
     augmented_entries = []
 
     for entry, resolved_ids in zip(entries, resolved_entry_ids):
-        matched_record = None
-        matched_identifier = None
-        matched_by = None
-        for resolved_id in resolved_ids:
-            matched_record = presence_map.get(resolved_id['identifier'])
-            if matched_record:
-                matched_identifier = resolved_id['identifier']
-                matched_by = resolved_id['match_type']
-                break
-
-        if matched_record:
-            relevant_count += 1
-            if matched_record['currently_present']:
-                currently_present_count += 1
+        matches = [
+            (resolved_id, presence_map[resolved_id['identifier']])
+            for resolved_id in resolved_ids
+            if resolved_id['identifier'] in presence_map
+        ]
+        # Prefer evidence in current images over historical-only evidence.
+        matches.sort(key=lambda item: not item[1]['currently_present'])
+        matched_identifier = matched_by = matched_record = None
+        if matches:
+            resolved_id, matched_record = matches[0]
+            matched_identifier = resolved_id['identifier']
+            matched_by = resolved_id['match_type']
+            if matched_record.get('via_alias'):
+                matched_by = f"{matched_by} (alias)"
 
         augmented_entries.append({
             **entry,
@@ -282,12 +371,115 @@ def _augment_entries_with_hitrack_presence(entries, identifier_resolver, total_c
             'hitrack_match': matched_record['hitrack_match'] if matched_record else None,
         })
 
+    if package_resolver:
+        _apply_package_presence(augmented_entries, package_resolver)
+
     return {
         'count': total_count if total_count is not None else len(augmented_entries),
         'entries': augmented_entries,
-        'relevant_in_hitrack_count': relevant_count,
-        'currently_present_count': currently_present_count,
+        'relevant_in_hitrack_count': sum(1 for entry in augmented_entries if entry['relevant_in_hitrack']),
+        'currently_present_count': sum(1 for entry in augmented_entries if entry['currently_present']),
     }
+
+
+def _malware_packages(entry):
+    """Package resolver for supply-chain entries: only malicious-package advisories."""
+    if entry.get('type') != 'malware':
+        return []
+    return parse_advisory_packages(entry)
+
+
+def _build_package_match_preview(rows) -> Dict:
+    image_names = sorted({name for row in rows for name in row['images']})
+    tag_labels = sorted({
+        f"{repository} : {tag}"
+        for repository, tag in RepositoryTag.objects.filter(
+            images__name__in=image_names,
+        ).values_list('repository__name', 'tag').distinct()
+    })
+    repositories = sorted({label.split(' : ', 1)[0] for label in tag_labels})
+    components = sorted(
+        (
+            {
+                'component_version_uuid': row['component_version_uuid'],
+                'name': row['name'],
+                'version': row['version'],
+                'ecosystem': row['ecosystem'],
+                'purl': row['purl'],
+                'image_count': len(row['images']),
+                'images': sorted(row['images'])[:3],
+            }
+            for row in rows
+        ),
+        key=lambda item: (str(item['name']).casefold(), str(item['version'])),
+    )
+    return {
+        'repository_count': len(repositories),
+        'repositories': repositories[:3],
+        'tag_count': len(tag_labels),
+        'tags': tag_labels[:3],
+        'image_count': len(image_names),
+        'images': image_names[:3],
+        'component_count': len(components),
+        'components': components[:10],
+    }
+
+
+def _apply_package_presence(entries, package_resolver, collector=None):
+    """Mark entries whose named packages are installed in a current image.
+
+    ``confirmed_present`` when the installed version is listed as affected by
+    the OSV record (or every version is affected); otherwise
+    ``package_present``: the name is installed but the version is not known to
+    be affected. Only entries without a confirmed vulnerability match are
+    considered.
+    """
+    pending = []
+    for entry in entries:
+        if entry.get('currently_present'):
+            continue
+        specs = package_resolver(entry)
+        if specs:
+            pending.append((entry, specs))
+    if not pending:
+        return
+
+    found = find_packages_in_images(
+        [spec for _, specs in pending for spec in specs],
+        current_images(),
+    )
+    for entry, specs in pending:
+        hits = [(spec, found[spec]) for spec in specs if spec in found]
+        if not hits:
+            continue
+
+        advisory = None
+        osv_id = entry.get('osv_id')
+        if osv_id:
+            try:
+                collector = collector or VulnerabilityDataCollector()
+                advisory = collector.get_osv_details(osv_id)
+            except Exception:
+                logger.exception('Could not load OSV record %s', osv_id)
+
+        affected_rows, present_rows = [], []
+        for spec, rows in hits:
+            explicit, affects_all = osv_affected_versions(advisory, spec) if advisory else (set(), False)
+            for row in rows:
+                present_rows.append(row)
+                if affects_all or row['version'] in explicit:
+                    affected_rows.append(row)
+
+        confirmed = bool(affected_rows)
+        rows = affected_rows or present_rows
+        entry.update({
+            'relevant_in_hitrack': True,
+            'currently_present': confirmed,
+            'match_status': 'confirmed_present' if confirmed else 'package_present',
+            'matched_by': 'Package and version' if confirmed else 'Package name',
+            'matched_identifier': ', '.join(sorted({f"{row['name']}@{row['version']}" for row in rows})[:5]),
+            'hitrack_match': _build_package_match_preview(rows),
+        })
 
 
 def _refresh_summary_hitrack_presence(summary: Dict) -> Dict:
@@ -344,17 +536,9 @@ def _refresh_summary_hitrack_presence(summary: Dict) -> Dict:
         **supply_bucket,
         **_augment_entries_with_hitrack_presence(
             supply_bucket.get('entries') or [],
-            lambda entry: [
-                {'identifier': entry.get('ghsa_id'), 'match_type': 'GHSA ID'},
-                {'identifier': entry.get('cve_id'), 'match_type': 'CVE ID'},
-                {'identifier': entry.get('osv_id'), 'match_type': 'OSV ID'},
-                *[
-                    {'identifier': alias, 'match_type': 'Alias'}
-                    for alias in (entry.get('aliases') or [])
-                ],
-                {'identifier': entry.get('advisory_id'), 'match_type': 'Advisory ID'},
-            ],
+            _supply_chain_identifiers,
             total_count=supply_bucket.get('count'),
+            package_resolver=_malware_packages,
         ),
     }
 
@@ -382,12 +566,7 @@ def build_live_weekly_threat_intel_summary(limit: int | None = 5) -> Dict:
         created_at__gte=week_start_datetime,
         created_at__lt=week_end_datetime,
     ).annotate(
-        currently_present=Exists(
-            ComponentVersionVulnerability.objects.filter(
-                vulnerability=OuterRef('pk'),
-                component_version__images__repository_tags__isnull=False,
-            )
-        )
+        currently_present=_present_in_current_images(),
     ).select_related('details').only(
         'uuid',
         'vulnerability_id',
@@ -481,32 +660,9 @@ def build_live_weekly_threat_intel_summary(limit: int | None = 5) -> Dict:
     kev_summary['collection_status'] = kev_collection_status
     supply_chain_summary = _augment_entries_with_hitrack_presence(
         supply_chain_summary.get('entries', []),
-        lambda entry: [
-            {
-                'identifier': entry.get('ghsa_id'),
-                'match_type': 'GHSA ID',
-            },
-            {
-                'identifier': entry.get('cve_id'),
-                'match_type': 'CVE ID',
-            },
-            {
-                'identifier': entry.get('osv_id'),
-                'match_type': 'OSV ID',
-            },
-            *[
-                {
-                    'identifier': alias,
-                    'match_type': 'Alias',
-                }
-                for alias in (entry.get('aliases') or [])
-            ],
-            {
-                'identifier': entry.get('advisory_id'),
-                'match_type': 'Advisory ID',
-            },
-        ],
+        _supply_chain_identifiers,
         total_count=supply_chain_summary.get('count'),
+        package_resolver=_malware_packages,
     )
     supply_chain_summary.update(supply_chain_metadata)
     if supply_chain_collection_status == 'available' and supply_chain_metadata.get('truncated'):

@@ -286,6 +286,11 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 # again. 0 disables reuse. Manual rescans always scan.
 SCAN_REUSE_HOURS = int(os.getenv('HITRACK_SCAN_REUSE_HOURS', '24'))
 
+# Stored scanner reports (SBOM / Grype JSON) kept per image and kind. Older
+# ones are pruned; the report behind the image's current results is always
+# kept in addition. Minimum 1.
+SCAN_ARTIFACT_RETENTION = int(os.getenv('HITRACK_SCAN_ARTIFACT_RETENTION', '2'))
+
 CELERY_RESULT_BACKEND = 'django-db'
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 600  # 10 minutes
@@ -314,12 +319,17 @@ CELERY_TASK_ROUTES = {
     'Rescan All Images with SBOM': {'queue': 'light', 'routing_key': 'light'},
     'Monitor Mass Rescan Progress': {'queue': 'light', 'routing_key': 'light'},
     'Reconcile Stale Scan States': {'queue': 'light', 'routing_key': 'light'},
+    'Rescan Current Images': {'queue': 'light', 'routing_key': 'light'},
+    'Backfill Threat Intel Index': {'queue': 'light', 'routing_key': 'light'},
+    'Rematch Images For Threat Intel': {'queue': 'light', 'routing_key': 'light'},
     'Update Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},
     'Update All Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},
     'Update Deb Components Latest Versions': {'queue': 'light', 'routing_key': 'light'},
     'Backfill Image Lineage Fields': {'queue': 'enrichment', 'routing_key': 'enrichment'},
     'Backfill Image SBOM Security Metadata': {'queue': 'enrichment', 'routing_key': 'enrichment'},
     'Recalculate Vulnerability Fix Availability': {'queue': 'light', 'routing_key': 'light'},
+    'Prune Scan Artifacts': {'queue': 'light', 'routing_key': 'light'},
+    'Refresh Dashboard Analytics': {'queue': 'light', 'routing_key': 'light'},
     'Deduplicate Images by Identity': {'queue': 'light', 'routing_key': 'light'},
     'Delete Old Repository Tags': {'queue': 'light', 'routing_key': 'light'},
     'Cleanup Threat Intel Snapshots': {'queue': 'light', 'routing_key': 'light'},

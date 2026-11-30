@@ -13,17 +13,14 @@ Liveness is therefore per digest: an image is live when its own digest has a
 live run, not only when it owns the run.
 """
 import hashlib
-import json
 from datetime import timedelta
 
 from django.conf import settings
-from django.core.files.base import ContentFile
-from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from core.models import ScanArtifact, ScanRun
+from core.models import ScanRun
 
 ACTIVE_RUN_STATUSES = ('queued', 'running')
 ACTIVE_IMAGE_STATUSES = ('pending', 'in_process')
@@ -213,8 +210,8 @@ def find_reusable_scan_source(image, *, now=None):
     return Image.objects.filter(
         digest=image.digest,
         scan_status='success',
-        sbom_data__isnull=False,
-        grype_data__isnull=False,
+        sbom_artifact__isnull=False,
+        grype_artifact__isnull=False,
     ).exclude(pk=image.pk).order_by('-updated_at').first()
 
 
@@ -302,13 +299,7 @@ def reap_stale_scans(*, now=None):
 
 
 def store_raw_artifact(image, kind, payload, *, scan_run=None, scanner_version=''):
-    """Store scanner JSON via Django storage (filesystem today, S3/MinIO when configured)."""
-    encoded = json.dumps(payload, separators=(',', ':'), sort_keys=True).encode()
-    checksum = hashlib.sha256(encoded).hexdigest()
-    key = f'scan-artifacts/{image.uuid}/{kind}/{checksum}.json'
-    if not default_storage.exists(key):
-        default_storage.save(key, ContentFile(encoded))
-    return ScanArtifact.objects.get_or_create(
-        image=image, kind=kind, checksum=checksum,
-        defaults={'scan_run': scan_run, 'storage_key': key, 'size_bytes': len(encoded), 'scanner_version': scanner_version},
-    )[0]
+    """Store scanner JSON via Django storage; see core.services.scan_artifacts."""
+    from core.services.scan_artifacts import store_report_artifact
+
+    return store_report_artifact(image, kind, payload, scan_run=scan_run, scanner_version=scanner_version)

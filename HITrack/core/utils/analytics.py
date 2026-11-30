@@ -5,6 +5,7 @@ from django.db import models, transaction
 from django.db.models import (
     Case,
     Count,
+    Exists,
     ExpressionWrapper,
     F,
     FloatField,
@@ -232,7 +233,28 @@ def build_shared_root_cause_queryset(base_queryset=None):
     )
 
 
-def build_base_lineage_image_queryset(base_queryset=None, include_risk_score: bool = True):
+def snapshot_image_status_filter():
+    """Images whose results the root-cause snapshots count.
+
+    Successfully scanned images, plus images queued for or in a rescan that
+    still carry component links from an earlier scan. A rescan only adds
+    links, so those are the image's last results; counting only 'success'
+    made a snapshot taken during the weekly bulk rescan lose about half its
+    rows. Images on their first scan have no links yet and stay excluded.
+    """
+    from ..models import ComponentVersion
+
+    return Q(scan_status='success') | Q(
+        Exists(ComponentVersion.images.through.objects.filter(image_id=OuterRef('pk'))),
+        scan_status__in=('pending', 'in_process'),
+    )
+
+
+def build_base_lineage_image_queryset(
+    base_queryset=None,
+    include_risk_score: bool = True,
+    include_rescanning: bool = False,
+):
     from ..models import ComponentVersionVulnerability, Image
 
     if base_queryset is None:
@@ -249,7 +271,7 @@ def build_base_lineage_image_queryset(base_queryset=None, include_risk_score: bo
     ).values('total_risk')[:1]
 
     queryset = base_queryset.filter(
-        scan_status='success',
+        snapshot_image_status_filter() if include_rescanning else Q(scan_status='success'),
         repository_tags__isnull=False,
     )
 
@@ -269,6 +291,7 @@ def build_base_lineage_snapshot_image_queryset(base_queryset=None):
     return build_base_lineage_image_queryset(
         base_queryset=base_queryset,
         include_risk_score=False,
+        include_rescanning=True,
     ).values(
         'uuid',
         'lineage_label',
@@ -502,122 +525,6 @@ def _bulk_insert_base_lineage_root_cause_rows(snapshot, serialized_rows, batch_s
     ], batch_size=batch_size)
 
 
-def _build_shared_root_cause_preview_maps_for_ids(component_version_uuids):
-    from ..models import ComponentVersionVulnerability, Repository
-
-    if not component_version_uuids:
-        return {}, {}
-
-    repository_rows = Repository.objects.filter(
-        tags__images__component_versions__uuid__in=component_version_uuids,
-        tags__images__scan_status='success',
-    ).values(
-        'tags__images__component_versions__uuid',
-        'uuid',
-        'name',
-    ).annotate(
-        affected_images_count=Count(
-            'tags__images',
-            filter=Q(tags__images__scan_status='success'),
-            distinct=True,
-        ),
-        affected_tags_count=Count(
-            'tags',
-            filter=Q(tags__images__scan_status='success'),
-            distinct=True,
-        ),
-    ).order_by(
-        'tags__images__component_versions__uuid',
-        '-affected_images_count',
-        'name',
-    )
-
-    repositories_preview_map = defaultdict(list)
-    for row in repository_rows:
-        component_version_uuid = str(row['tags__images__component_versions__uuid'])
-        preview_list = repositories_preview_map[component_version_uuid]
-        if len(preview_list) >= 5:
-            continue
-        preview_list.append({
-            'repository_uuid': str(row['uuid']),
-            'repository_name': row['name'],
-            'affected_images_count': row['affected_images_count'] or 0,
-            'affected_tags_count': row['affected_tags_count'] or 0,
-        })
-
-    vulnerability_rows = ComponentVersionVulnerability.objects.filter(
-        component_version__uuid__in=component_version_uuids,
-    ).values(
-        'component_version__uuid',
-        'vulnerability__uuid',
-        'vulnerability__vulnerability_id',
-        'vulnerability__severity',
-        'vulnerability__epss',
-        'vulnerability__details__cisa_kev_known_exploited',
-        'vulnerability__details__exploit_available',
-        'fix_status',
-    )
-
-    severity_rank_map = {
-        'CRITICAL': 4,
-        'HIGH': 3,
-        'MEDIUM': 2,
-        'LOW': 1,
-        'UNKNOWN': 0,
-    }
-    vulnerabilities_preview_map = defaultdict(list)
-    grouped_vulnerability_rows = defaultdict(list)
-    for row in vulnerability_rows:
-        grouped_vulnerability_rows[str(row['component_version__uuid'])].append(row)
-
-    for component_version_uuid, rows in grouped_vulnerability_rows.items():
-        rows.sort(
-            key=lambda row: (
-                -severity_rank_map.get((row['vulnerability__severity'] or 'UNKNOWN').upper(), 0),
-                -(row['vulnerability__epss'] or 0.0),
-                row['vulnerability__vulnerability_id'] or '',
-            )
-        )
-        vulnerabilities_preview_map[component_version_uuid] = [
-            {
-                'uuid': str(row['vulnerability__uuid']),
-                'vulnerability_id': row['vulnerability__vulnerability_id'],
-                'severity': row['vulnerability__severity'] or 'UNKNOWN',
-                'epss': round(float(row['vulnerability__epss'] or 0.0), 3),
-                'cisa_kev': bool(row['vulnerability__details__cisa_kev_known_exploited']),
-                'exploit_available': bool(row['vulnerability__details__exploit_available']),
-                'fix_status': row['fix_status'],
-            }
-            for row in rows[:5]
-        ]
-
-    return repositories_preview_map, vulnerabilities_preview_map
-
-
-def _populate_shared_root_cause_snapshot_previews(snapshot, batch_size=500):
-    from ..models import SharedRootCauseAnalyticsSnapshotRow
-
-    rows = list(snapshot.rows.all())
-    if not rows:
-        return
-
-    component_version_uuids = [str(row.component_version_uuid) for row in rows]
-    repositories_preview_map, vulnerabilities_preview_map = _build_shared_root_cause_preview_maps_for_ids(
-        component_version_uuids
-    )
-
-    for row in rows:
-        component_version_uuid = str(row.component_version_uuid)
-        row.repositories_preview = repositories_preview_map.get(component_version_uuid, [])
-        row.vulnerabilities_preview = vulnerabilities_preview_map.get(component_version_uuid, [])
-
-    SharedRootCauseAnalyticsSnapshotRow.objects.bulk_update(
-        rows,
-        ['repositories_preview', 'vulnerabilities_preview'],
-        batch_size=batch_size,
-    )
-
-
 def _build_base_lineage_preview_maps_for_labels(lineage_labels):
     if not lineage_labels:
         return {}, {}, {}
@@ -773,39 +680,259 @@ def _populate_base_lineage_snapshot_previews(snapshot, batch_size=500):
     )
 
 
+_SHARED_SEVERITY_WEIGHTS = {'CRITICAL': 40.0, 'HIGH': 25.0, 'MEDIUM': 12.0, 'LOW': 5.0}
+
+
+def _cvv_weighted_risk(severity, epss, kev, exploit, ransomware_use, fix_status) -> float:
+    """Python twin of ``_cvv_weighted_risk_expression``; keep the two in sync."""
+    return (
+        _SHARED_SEVERITY_WEIGHTS.get(severity, 2.0)
+        + float(epss or 0.0) * 20.0
+        + (20.0 if kev else 0.0)
+        + (10.0 if exploit else 0.0)
+        + (15.0 if ransomware_use == 'Known' else 0.0)
+        + 10.0
+        + (0.0 if fix_status == 'available' else 8.0)
+    )
+
+
+def _collect_shared_root_cause_vulnerability_state():
+    """One pass over component-version vulnerabilities, keyed by component version.
+
+    Produces the same counts, risk and fixability as the aggregate annotations in
+    ``build_shared_root_cause_queryset`` without joining them against images.
+    """
+    from ..models import ComponentVersionVulnerability
+
+    state = {}
+    rows = ComponentVersionVulnerability.objects.values_list(
+        'component_version_id',
+        'vulnerability__uuid',
+        'vulnerability__vulnerability_id',
+        'vulnerability__severity',
+        'vulnerability__epss',
+        'vulnerability__details__cisa_kev_known_exploited',
+        'vulnerability__details__exploit_available',
+        'vulnerability__details__cisa_kev_ransomware_use',
+        'fix_status',
+    )
+    for (cv_id, vuln_uuid, vuln_id, severity, epss, kev, exploit, ransomware_use, fix_status) in rows.iterator(chunk_size=5000):
+        entry = state.get(cv_id)
+        if entry is None:
+            entry = state[cv_id] = {
+                'vulnerabilities_count': 0,
+                'critical_vulnerabilities_count': 0,
+                'high_vulnerabilities_count': 0,
+                'kev_vulnerabilities_count': 0,
+                'exploit_vulnerabilities_count': 0,
+                'weighted_risk_score': 0.0,
+                'max_fix_priority': 0,
+                'fixability_breakdown': {
+                    'fixable_now': 0,
+                    'fix_exists_but_not_in_repo': 0,
+                    'no_fix': 0,
+                    'fix_unknown': 0,
+                },
+                'vulnerabilities': [],
+            }
+        entry['vulnerabilities_count'] += 1
+        if severity == 'CRITICAL':
+            entry['critical_vulnerabilities_count'] += 1
+        elif severity == 'HIGH':
+            entry['high_vulnerabilities_count'] += 1
+        if kev:
+            entry['kev_vulnerabilities_count'] += 1
+        if exploit:
+            entry['exploit_vulnerabilities_count'] += 1
+        entry['weighted_risk_score'] += _cvv_weighted_risk(severity, epss, kev, exploit, ransomware_use, fix_status)
+        priority = FIXABILITY_PRIORITY.get(fix_status, 0)
+        if priority > entry['max_fix_priority']:
+            entry['max_fix_priority'] = priority
+        breakdown = entry['fixability_breakdown']
+        if fix_status == 'available':
+            breakdown['fixable_now'] += 1
+        elif fix_status == 'not_in_repo':
+            breakdown['fix_exists_but_not_in_repo'] += 1
+        elif fix_status in ('not_fixed', 'wont_fix'):
+            breakdown['no_fix'] += 1
+        elif fix_status in ('unknown', 'version_unknown') or fix_status is None:
+            breakdown['fix_unknown'] += 1
+        entry['vulnerabilities'].append((vuln_uuid, vuln_id, severity, epss, kev, exploit, fix_status))
+    return state
+
+
+def _shared_root_cause_vulnerabilities_preview(vulnerabilities):
+    ranked = sorted(
+        vulnerabilities,
+        key=lambda item: (-get_severity_rank(item[2]), -(item[3] or 0.0), item[1] or ''),
+    )[:5]
+    return [
+        {
+            'uuid': str(vuln_uuid),
+            'vulnerability_id': vuln_id,
+            'severity': severity or 'UNKNOWN',
+            'epss': round(float(epss or 0.0), 3),
+            'cisa_kev': bool(kev),
+            'exploit_available': bool(exploit),
+            'fix_status': fix_status,
+        }
+        for vuln_uuid, vuln_id, severity, epss, kev, exploit, fix_status in ranked
+    ]
+
+
+def build_shared_root_cause_snapshot_rows():
+    """Shared root-cause rows computed from bounded scans instead of one aggregate.
+
+    ``build_shared_root_cause_queryset`` annotates every component version with
+    distinct counts over images x tags x releases x vulnerabilities in a single
+    GROUP BY. On large estates that join is the product of those fan-outs and
+    spills tens of GB of temp files. Here each table is read once (component
+    version/image links streamed in key order) and the counts are assembled in
+    memory, which is bounded by the number of images and component versions.
+    """
+    from ..models import (
+        ComponentVersion,
+        Image,
+        Repository,
+        RepositoryTag,
+        RepositoryTagRelease,
+    )
+
+    vulnerability_state = _collect_shared_root_cause_vulnerability_state()
+    if not vulnerability_state:
+        return []
+
+    active_image_seen_at = dict(
+        Image.objects.filter(
+            snapshot_image_status_filter(),
+            repository_tags__isnull=False,
+        ).values_list('uuid', 'updated_at').distinct()
+    )
+    image_tags = defaultdict(list)
+    for image_id, tag_id in Image.repository_tags.through.objects.filter(
+        image_id__in=list(active_image_seen_at),
+    ).values_list('image_id', 'repositorytag_id'):
+        image_tags[image_id].append(tag_id)
+    tag_ids = {tag_id for tags in image_tags.values() for tag_id in tags}
+    tag_repository = dict(
+        RepositoryTag.objects.filter(uuid__in=tag_ids).values_list('uuid', 'repository_id')
+    )
+    tag_releases = defaultdict(set)
+    for tag_id, release_id in RepositoryTagRelease.objects.filter(
+        repository_tag_id__in=tag_ids,
+    ).values_list('repository_tag_id', 'release_id'):
+        tag_releases[tag_id].add(release_id)
+    repository_names = dict(
+        Repository.objects.filter(uuid__in=set(tag_repository.values())).values_list('uuid', 'name')
+    )
+
+    image_side = {}
+
+    def finish(cv_id, image_ids):
+        tags, repositories, releases = set(), set(), set()
+        repository_images, repository_tags = defaultdict(set), defaultdict(set)
+        latest_seen_at = None
+        for image_id in image_ids:
+            seen_at = active_image_seen_at[image_id]
+            if seen_at and (latest_seen_at is None or seen_at > latest_seen_at):
+                latest_seen_at = seen_at
+            for tag_id in image_tags[image_id]:
+                tags.add(tag_id)
+                releases.update(tag_releases.get(tag_id, ()))
+                repository_id = tag_repository.get(tag_id)
+                if repository_id is not None:
+                    repositories.add(repository_id)
+                    repository_images[repository_id].add(image_id)
+                    repository_tags[repository_id].add(tag_id)
+        preview = sorted(
+            repository_images,
+            key=lambda repository_id: (-len(repository_images[repository_id]), repository_names.get(repository_id) or ''),
+        )[:5]
+        image_side[cv_id] = {
+            'affected_images_count': len(image_ids),
+            'affected_repositories_count': len(repositories),
+            'affected_tags_count': len(tags),
+            'affected_releases_count': len(releases),
+            'latest_seen_at': latest_seen_at,
+            'repositories_preview': [
+                {
+                    'repository_uuid': str(repository_id),
+                    'repository_name': repository_names.get(repository_id),
+                    'affected_images_count': len(repository_images[repository_id]),
+                    'affected_tags_count': len(repository_tags[repository_id]),
+                }
+                for repository_id in preview
+            ],
+        }
+
+    links = ComponentVersion.images.through.objects.filter(
+        componentversion_id__in=list(vulnerability_state),
+    ).order_by('componentversion_id').values_list('componentversion_id', 'image_id')
+    current_cv, current_images = None, set()
+    for cv_id, image_id in links.iterator(chunk_size=10000):
+        if cv_id != current_cv:
+            if current_images:
+                finish(current_cv, current_images)
+            current_cv, current_images = cv_id, set()
+        if image_id in active_image_seen_at:
+            current_images.add(image_id)
+    if current_images:
+        finish(current_cv, current_images)
+
+    rows = []
+    cv_ids = list(image_side)
+    for start in range(0, len(cv_ids), 1000):
+        for cv in ComponentVersion.objects.filter(uuid__in=cv_ids[start:start + 1000]).values(
+            'uuid', 'version', 'purl', 'latest_version',
+            'component__uuid', 'component__name', 'component__type',
+        ):
+            vulns = vulnerability_state[cv['uuid']]
+            images = image_side[cv['uuid']]
+            rows.append({
+                'uuid': str(cv['uuid']),
+                'component_uuid': str(cv['component__uuid']),
+                'component_name': cv['component__name'],
+                'version': cv['version'],
+                'component_type': cv['component__type'],
+                'purl': cv['purl'],
+                'latest_version': cv['latest_version'],
+                'affected_repositories_count': images['affected_repositories_count'],
+                'affected_tags_count': images['affected_tags_count'],
+                'affected_releases_count': images['affected_releases_count'],
+                'affected_images_count': images['affected_images_count'],
+                'vulnerabilities_count': vulns['vulnerabilities_count'],
+                'critical_vulnerabilities_count': vulns['critical_vulnerabilities_count'],
+                'high_vulnerabilities_count': vulns['high_vulnerabilities_count'],
+                'kev_vulnerabilities_count': vulns['kev_vulnerabilities_count'],
+                'exploit_vulnerabilities_count': vulns['exploit_vulnerabilities_count'],
+                'weighted_risk_score': round(vulns['weighted_risk_score'], 2),
+                'max_fix_priority': vulns['max_fix_priority'],
+                'fixability_category': get_fixability_category_from_priority(vulns['max_fix_priority']),
+                'fixability_breakdown': dict(vulns['fixability_breakdown']),
+                'latest_seen_at': images['latest_seen_at'],
+                'repositories_preview': images['repositories_preview'],
+                'vulnerabilities_preview': _shared_root_cause_vulnerabilities_preview(vulns['vulnerabilities']),
+            })
+    return rows
+
+
 def save_shared_root_cause_analytics_snapshot(snapshot_date=None, batch_size: int = 500):
     from ..models import (
         SharedRootCauseAnalyticsSnapshot,
     )
 
     snapshot_date = snapshot_date or timezone.localdate()
-    queryset = build_shared_root_cause_queryset().select_related('component')
+    serialized_rows = build_shared_root_cause_snapshot_rows()
 
+    # Rows are computed before touching the snapshot so readers keep seeing the
+    # previous snapshot until the new one is complete.
     with transaction.atomic():
         snapshot, _ = SharedRootCauseAnalyticsSnapshot.objects.update_or_create(
             snapshot_date=snapshot_date,
-            defaults={'total_items': 0},
+            defaults={'total_items': len(serialized_rows)},
         )
         snapshot.rows.all().delete()
-
-    buffered = []
-    total_items = 0
-    for component_version in queryset.iterator(chunk_size=batch_size):
-        buffered.append(component_version)
-        if len(buffered) >= batch_size:
-            serialized_rows = serialize_shared_root_cause_summary_rows(buffered)
-            _bulk_insert_shared_root_cause_rows(snapshot, serialized_rows, batch_size=batch_size)
-            total_items += len(serialized_rows)
-            buffered = []
-
-    if buffered:
-        serialized_rows = serialize_shared_root_cause_summary_rows(buffered)
         _bulk_insert_shared_root_cause_rows(snapshot, serialized_rows, batch_size=batch_size)
-        total_items += len(serialized_rows)
-
-    _populate_shared_root_cause_snapshot_previews(snapshot, batch_size=batch_size)
-    snapshot.total_items = total_items
-    snapshot.save(update_fields=['total_items', 'updated_at'])
     return snapshot
 
 
@@ -819,13 +946,6 @@ def save_base_lineage_root_cause_analytics_snapshot(snapshot_date=None, batch_si
 
     snapshot_date = snapshot_date or timezone.localdate()
     image_queryset = build_base_lineage_snapshot_image_queryset()
-
-    with transaction.atomic():
-        snapshot, _ = BaseLineageRootCauseAnalyticsSnapshot.objects.update_or_create(
-            snapshot_date=snapshot_date,
-            defaults={'total_items': 0},
-        )
-        snapshot.rows.all().delete()
 
     lineage_stats = {}
 
@@ -987,12 +1107,15 @@ def save_base_lineage_root_cause_analytics_snapshot(snapshot_date=None, batch_si
             ],
         })
 
-    total_items = len(serialized_rows)
-    if serialized_rows:
-        _bulk_insert_base_lineage_root_cause_rows(snapshot, serialized_rows, batch_size=batch_size)
-
-    snapshot.total_items = total_items
-    snapshot.save(update_fields=['total_items', 'updated_at'])
+    # Swap the rows in one transaction so readers never see a half-built snapshot.
+    with transaction.atomic():
+        snapshot, _ = BaseLineageRootCauseAnalyticsSnapshot.objects.update_or_create(
+            snapshot_date=snapshot_date,
+            defaults={'total_items': len(serialized_rows)},
+        )
+        snapshot.rows.all().delete()
+        if serialized_rows:
+            _bulk_insert_base_lineage_root_cause_rows(snapshot, serialized_rows, batch_size=batch_size)
     return snapshot
 
 
@@ -1505,43 +1628,11 @@ def build_dashboard_fixability_analytics():
     }
 
 
-def _aggregate_asset_rows(rows, asset_type: str, name_builder):
-    assets = {}
-    for row in rows:
-        asset_uuid = str(row['asset_uuid'])
-        asset = assets.setdefault(
-            asset_uuid,
-            {
-                'uuid': asset_uuid,
-                'name': name_builder(row),
-                'asset_type': asset_type,
-                'weighted_risk_score': 0.0,
-                'unique_vulnerabilities': 0,
-                'critical_vulnerabilities': 0,
-                'kev_vulnerabilities': 0,
-            },
-        )
-        fixability_category = get_fixability_category_from_priority(row['max_fix_priority'] or 0)
-        risk_score = calculate_weighted_risk_score(
-            severity=row['vulnerability__severity'],
-            epss=row['vulnerability__epss'],
-            cisa_kev=bool(row['vulnerability__details__cisa_kev_known_exploited']),
-            exploit_available=bool(row['vulnerability__details__exploit_available']),
-            ransomware=row['vulnerability__details__cisa_kev_ransomware_use'] == 'Known',
-            currently_present=True,
-            not_fixable=fixability_category != 'fixable_now',
-        )
-        asset['weighted_risk_score'] += risk_score
-        asset['unique_vulnerabilities'] += 1
-        if row['vulnerability__severity'] == 'CRITICAL':
-            asset['critical_vulnerabilities'] += 1
-        if row['vulnerability__details__cisa_kev_known_exploited']:
-            asset['kev_vulnerabilities'] += 1
-
-    ranked_assets = list(assets.values())
-    for asset in ranked_assets:
+def _rank_assets(assets):
+    ranked = list(assets)
+    for asset in ranked:
         asset['weighted_risk_score'] = round(asset['weighted_risk_score'], 2)
-    ranked_assets.sort(
+    ranked.sort(
         key=lambda asset: (
             -asset['weighted_risk_score'],
             -asset['critical_vulnerabilities'],
@@ -1549,188 +1640,207 @@ def _aggregate_asset_rows(rows, asset_type: str, name_builder):
             asset['name'],
         )
     )
-    return ranked_assets
+    return ranked
 
 
 def build_dashboard_risk_rankings(limit: int = 5):
-    from ..models import ComponentVersionVulnerability
+    """Top vulnerabilities, repositories, tags, images and releases by weighted risk.
 
-    base_queryset = ComponentVersionVulnerability.objects.filter(
-        component_version__images__scan_status='success',
+    An asset's score sums, over the distinct vulnerabilities in its scanned
+    images, each vulnerability's risk at the best fix status seen in that
+    asset. One SQL aggregate per asset type joined every vulnerable component
+    to every image, tag and release (millions of rows, minutes per dashboard
+    load), so each table is read once and the links are streamed image by
+    image. Only the vulnerability map of the current image, and the maps of
+    repositories, releases and multi-image tags, are held at a time.
+    """
+    from ..models import (
+        ComponentVersion,
+        ComponentVersionVulnerability,
+        Image,
+        RepositoryTag,
+        RepositoryTagRelease,
+        Vulnerability,
     )
 
-    vulnerability_rows = base_queryset.values(
-        'vulnerability__uuid',
-        'vulnerability__vulnerability_id',
-        'vulnerability__severity',
-        'vulnerability__epss',
-        'vulnerability__details__cisa_kev_known_exploited',
-        'vulnerability__details__exploit_available',
-        'vulnerability__details__cisa_kev_ransomware_use',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
-        active_images_count=Count('component_version__images', distinct=True),
+    # Keys are UUID text and vulnerability indexes rather than uuid.UUID objects:
+    # building and hashing millions of those dominated the run time.
+    def text(field):
+        return Cast(field, output_field=models.TextField())
+
+    vulnerability_index = {}
+    component_vulnerabilities = defaultdict(dict)
+    for component_version_id, vulnerability_uuid, fix_status in ComponentVersionVulnerability.objects.annotate(
+        cv=text('component_version_id'), vuln=text('vulnerability_id'),
+    ).values_list('cv', 'vuln', 'fix_status').iterator(chunk_size=10000):
+        vulnerability_id = vulnerability_index.setdefault(vulnerability_uuid, len(vulnerability_index))
+        priorities = component_vulnerabilities[component_version_id]
+        priority = FIXABILITY_PRIORITY.get(fix_status, 0)
+        if priority > priorities.get(vulnerability_id, -1):
+            priorities[vulnerability_id] = priority
+
+    vulnerabilities = {}
+    for row in Vulnerability.objects.filter(
+        uuid__in=list(vulnerability_index),
+    ).annotate(key=text('uuid')).values_list(
+        'key', 'vulnerability_id', 'severity', 'epss',
+        'details__cisa_kev_known_exploited', 'details__exploit_available', 'details__cisa_kev_ransomware_use',
+    ):
+        uuid, name, severity, epss, kev, exploit, ransomware = row
+        vulnerabilities[vulnerability_index[uuid]] = {
+            'uuid': uuid,
+            'name': name,
+            'severity': severity,
+            # Indexed by "not fixable now"; assets always count as currently present.
+            'risk': [
+                calculate_weighted_risk_score(
+                    severity=severity,
+                    epss=epss,
+                    cisa_kev=bool(kev),
+                    exploit_available=bool(exploit),
+                    ransomware=ransomware == 'Known',
+                    currently_present=True,
+                    not_fixable=not_fixable,
+                )
+                for not_fixable in (False, True)
+            ],
+            'critical': severity == 'CRITICAL',
+            'kev': bool(kev),
+        }
+
+    image_names = dict(
+        Image.objects.filter(scan_status='success').annotate(key=text('uuid')).values_list('key', 'name')
     )
+    image_tags = defaultdict(list)
+    tag_image_counts = defaultdict(int)
+    for image_id, tag_id in Image.repository_tags.through.objects.filter(
+        image__scan_status='success',
+    ).annotate(image_key=text('image_id'), tag_key=text('repositorytag_id')).values_list('image_key', 'tag_key'):
+        image_tags[image_id].append(tag_id)
+        tag_image_counts[tag_id] += 1
+    tags = {
+        uuid: (repository_id, repository_name, tag)
+        for uuid, repository_id, repository_name, tag in RepositoryTag.objects.filter(
+            uuid__in=list(tag_image_counts),
+        ).annotate(key=text('uuid'), repository_key=text('repository_id')).values_list(
+            'key', 'repository_key', 'repository__name', 'tag',
+        )
+    }
+    tag_releases = defaultdict(set)
+    release_names = {}
+    for tag_id, release_id, release_name in RepositoryTagRelease.objects.filter(
+        repository_tag_id__in=list(tags),
+    ).annotate(tag_key=text('repository_tag_id'), release_key=text('release_id')).values_list(
+        'tag_key', 'release_key', 'release__name',
+    ):
+        tag_releases[tag_id].add(release_id)
+        release_names[release_id] = release_name
+
+    def new_asset(uuid, name, asset_type):
+        return {
+            'uuid': str(uuid),
+            'name': name,
+            'asset_type': asset_type,
+            'weighted_risk_score': 0.0,
+            'unique_vulnerabilities': 0,
+            'critical_vulnerabilities': 0,
+            'kev_vulnerabilities': 0,
+        }
+
+    def score(asset, priorities):
+        for vulnerability_id, priority in priorities.items():
+            vulnerability = vulnerabilities[vulnerability_id]
+            not_fixable = get_fixability_category_from_priority(priority) != 'fixable_now'
+            asset['weighted_risk_score'] += vulnerability['risk'][not_fixable]
+            asset['unique_vulnerabilities'] += 1
+            if vulnerability['critical']:
+                asset['critical_vulnerabilities'] += 1
+            if vulnerability['kev']:
+                asset['kev_vulnerabilities'] += 1
+        return asset
+
+    def merge(target, priorities):
+        for vulnerability_id, priority in priorities.items():
+            if priority > target.get(vulnerability_id, -1):
+                target[vulnerability_id] = priority
+
+    vulnerability_priority = {}
+    repository_priorities = defaultdict(dict)
+    release_priorities = defaultdict(dict)
+    shared_tag_priorities = defaultdict(dict)
+    image_assets, tag_assets = [], []
+
+    def finish_image(image_id, priorities):
+        if not priorities:
+            return
+        merge(vulnerability_priority, priorities)
+        image_asset = score(new_asset(image_id, image_names[image_id], 'image'), priorities)
+        image_assets.append(image_asset)
+        repositories, releases = set(), set()
+        for tag_id in image_tags.get(image_id, ()):
+            tag = tags.get(tag_id)
+            if tag is None:
+                continue
+            repositories.add(tag[0])
+            releases.update(tag_releases.get(tag_id, ()))
+            if tag_image_counts[tag_id] > 1:
+                merge(shared_tag_priorities[tag_id], priorities)
+            else:
+                # A tag on a single image has exactly that image's vulnerabilities.
+                tag_assets.append(dict(
+                    image_asset, uuid=str(tag_id), name=f'{tag[1]}:{tag[2]}', asset_type='repository_tag',
+                ))
+        for repository_id in repositories:
+            merge(repository_priorities[repository_id], priorities)
+        for release_id in releases:
+            merge(release_priorities[release_id], priorities)
+
+    current_image, current_priorities = None, {}
+    for image_id, component_version_id in ComponentVersion.images.through.objects.filter(
+        image__scan_status='success',
+        componentversion_id__in=list(component_vulnerabilities),
+    ).annotate(image_key=text('image_id'), cv_key=text('componentversion_id')).order_by('image_id').values_list(
+        'image_key', 'cv_key',
+    ).iterator(chunk_size=10000):
+        if image_id != current_image:
+            finish_image(current_image, current_priorities)
+            current_image, current_priorities = image_id, {}
+        merge(current_priorities, component_vulnerabilities[component_version_id])
+    finish_image(current_image, current_priorities)
 
     vulnerability_rankings = []
-    for row in vulnerability_rows:
-        fixability_category = get_fixability_category_from_priority(row['max_fix_priority'] or 0)
+    for vulnerability_id, priority in vulnerability_priority.items():
+        vulnerability = vulnerabilities[vulnerability_id]
+        not_fixable = get_fixability_category_from_priority(priority) != 'fixable_now'
         vulnerability_rankings.append({
-            'uuid': str(row['vulnerability__uuid']),
-            'name': row['vulnerability__vulnerability_id'],
+            'uuid': vulnerability['uuid'],
+            'name': vulnerability['name'],
             'asset_type': 'vulnerability',
-            'weighted_risk_score': calculate_weighted_risk_score(
-                severity=row['vulnerability__severity'],
-                epss=row['vulnerability__epss'],
-                cisa_kev=bool(row['vulnerability__details__cisa_kev_known_exploited']),
-                exploit_available=bool(row['vulnerability__details__exploit_available']),
-                ransomware=row['vulnerability__details__cisa_kev_ransomware_use'] == 'Known',
-                currently_present=(row['active_images_count'] or 0) > 0,
-                not_fixable=fixability_category != 'fixable_now',
-            ),
-            'severity': row['vulnerability__severity'],
-            'currently_present': (row['active_images_count'] or 0) > 0,
+            'weighted_risk_score': vulnerability['risk'][not_fixable],
+            'severity': vulnerability['severity'],
+            'currently_present': True,
         })
     vulnerability_rankings.sort(
         key=lambda item: (-item['weighted_risk_score'], -get_severity_rank(item['severity']), item['name'])
     )
 
-    repository_rows = base_queryset.annotate(
-        asset_uuid=models.F('component_version__images__repository_tags__repository__uuid'),
-        repository_name=models.F('component_version__images__repository_tags__repository__name'),
-        vulnerability_severity=models.F('vulnerability__severity'),
-        vulnerability_epss=models.F('vulnerability__epss'),
-        vulnerability_kev=models.F('vulnerability__details__cisa_kev_known_exploited'),
-        vulnerability_exploit=models.F('vulnerability__details__exploit_available'),
-        vulnerability_ransomware=models.F('vulnerability__details__cisa_kev_ransomware_use'),
-    ).exclude(
-        asset_uuid__isnull=True,
-    ).values(
-        'asset_uuid',
-        'repository_name',
-        'vulnerability__uuid',
-        'vulnerability_severity',
-        'vulnerability_epss',
-        'vulnerability_kev',
-        'vulnerability_exploit',
-        'vulnerability_ransomware',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
+    tag_assets.extend(
+        score(new_asset(tag_id, f'{tags[tag_id][1]}:{tags[tag_id][2]}', 'repository_tag'), priorities)
+        for tag_id, priorities in shared_tag_priorities.items()
     )
-
-    tag_rows = base_queryset.annotate(
-        asset_uuid=models.F('component_version__images__repository_tags__uuid'),
-        repository_name=models.F('component_version__images__repository_tags__repository__name'),
-        tag_name=models.F('component_version__images__repository_tags__tag'),
-        vulnerability_severity=models.F('vulnerability__severity'),
-        vulnerability_epss=models.F('vulnerability__epss'),
-        vulnerability_kev=models.F('vulnerability__details__cisa_kev_known_exploited'),
-        vulnerability_exploit=models.F('vulnerability__details__exploit_available'),
-        vulnerability_ransomware=models.F('vulnerability__details__cisa_kev_ransomware_use'),
-    ).exclude(
-        asset_uuid__isnull=True,
-    ).values(
-        'asset_uuid',
-        'repository_name',
-        'tag_name',
-        'vulnerability__uuid',
-        'vulnerability_severity',
-        'vulnerability_epss',
-        'vulnerability_kev',
-        'vulnerability_exploit',
-        'vulnerability_ransomware',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
-    )
-
-    image_rows = base_queryset.annotate(
-        asset_uuid=models.F('component_version__images__uuid'),
-        image_name=models.F('component_version__images__name'),
-        vulnerability_severity=models.F('vulnerability__severity'),
-        vulnerability_epss=models.F('vulnerability__epss'),
-        vulnerability_kev=models.F('vulnerability__details__cisa_kev_known_exploited'),
-        vulnerability_exploit=models.F('vulnerability__details__exploit_available'),
-        vulnerability_ransomware=models.F('vulnerability__details__cisa_kev_ransomware_use'),
-    ).exclude(
-        asset_uuid__isnull=True,
-    ).values(
-        'asset_uuid',
-        'image_name',
-        'vulnerability__uuid',
-        'vulnerability_severity',
-        'vulnerability_epss',
-        'vulnerability_kev',
-        'vulnerability_exploit',
-        'vulnerability_ransomware',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
-    )
-
-    release_rows = base_queryset.annotate(
-        asset_uuid=models.F('component_version__images__repository_tags__releases__release__uuid'),
-        release_name=models.F('component_version__images__repository_tags__releases__release__name'),
-        vulnerability_severity=models.F('vulnerability__severity'),
-        vulnerability_epss=models.F('vulnerability__epss'),
-        vulnerability_kev=models.F('vulnerability__details__cisa_kev_known_exploited'),
-        vulnerability_exploit=models.F('vulnerability__details__exploit_available'),
-        vulnerability_ransomware=models.F('vulnerability__details__cisa_kev_ransomware_use'),
-    ).exclude(
-        asset_uuid__isnull=True,
-    ).values(
-        'asset_uuid',
-        'release_name',
-        'vulnerability__uuid',
-        'vulnerability_severity',
-        'vulnerability_epss',
-        'vulnerability_kev',
-        'vulnerability_exploit',
-        'vulnerability_ransomware',
-    ).annotate(
-        max_fix_priority=Max(_fix_priority_case()),
-    )
-
-    def normalize_asset_rows(raw_rows):
-        normalized = []
-        for row in raw_rows:
-            normalized.append({
-                'asset_uuid': row['asset_uuid'],
-                'max_fix_priority': row['max_fix_priority'],
-                'vulnerability__severity': row.get('vulnerability_severity'),
-                'vulnerability__epss': row.get('vulnerability_epss'),
-                'vulnerability__details__cisa_kev_known_exploited': row.get('vulnerability_kev'),
-                'vulnerability__details__exploit_available': row.get('vulnerability_exploit'),
-                'vulnerability__details__cisa_kev_ransomware_use': row.get('vulnerability_ransomware'),
-                **row,
-            })
-        return normalized
-
-    repositories = _aggregate_asset_rows(
-        normalize_asset_rows(repository_rows),
-        'repository',
-        lambda row: row['repository_name'],
-    )[:limit]
-    tags = _aggregate_asset_rows(
-        normalize_asset_rows(tag_rows),
-        'repository_tag',
-        lambda row: f"{row['repository_name']}:{row['tag_name']}",
-    )[:limit]
-    images = _aggregate_asset_rows(
-        normalize_asset_rows(image_rows),
-        'image',
-        lambda row: row['image_name'],
-    )[:limit]
-    releases = _aggregate_asset_rows(
-        normalize_asset_rows(release_rows),
-        'release',
-        lambda row: row['release_name'],
-    )[:limit]
-
+    repository_names = {repository_id: name for repository_id, name, _ in tags.values()}
     return {
         'vulnerabilities': vulnerability_rankings[:limit],
-        'repositories': repositories,
-        'tags': tags,
-        'images': images,
-        'releases': releases,
+        'repositories': _rank_assets(
+            score(new_asset(repository_id, repository_names[repository_id], 'repository'), priorities)
+            for repository_id, priorities in repository_priorities.items()
+        )[:limit],
+        'tags': _rank_assets(tag_assets)[:limit],
+        'images': _rank_assets(image_assets)[:limit],
+        'releases': _rank_assets(
+            score(new_asset(release_id, release_names[release_id], 'release'), priorities)
+            for release_id, priorities in release_priorities.items()
+        )[:limit],
     }
 
 

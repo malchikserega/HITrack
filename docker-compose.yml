@@ -2,6 +2,8 @@ services:
   hitrack-db:
     image: postgres:17-alpine
     restart: always
+    # Fail a runaway query instead of letting its sort/hash spill fill the host disk.
+    command: ["postgres", "-c", "temp_file_limit=10GB"]
     environment:
       - POSTGRES_USER=hitrack
       - POSTGRES_PASSWORD=hitrack
@@ -174,6 +176,7 @@ services:
 
   httpd:
     image: httpd:latest
+    restart: always
     ports:
       - "127.0.0.1:1337:80"
     volumes:

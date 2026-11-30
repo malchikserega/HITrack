@@ -156,8 +156,21 @@ class Image(models.Model):
         help_text='Registry credentials used when this image is scanned without a repository tag.',
     )
     repository_tags = models.ManyToManyField(RepositoryTag, related_name='images', blank=True)
-    sbom_data = models.JSONField(null=True, blank=True)
-    grype_data = models.JSONField(null=True, blank=True)
+    # The stored reports behind the image's current results. The reports
+    # themselves live in storage (core.services.scan_artifacts): kept in this
+    # table, every status save rewrote tens of megabytes per image.
+    sbom_artifact = models.ForeignKey(
+        'ScanArtifact', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    grype_artifact = models.ForeignKey(
+        'ScanArtifact', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    # Build time of the Grype vulnerability database behind the current Grype report.
+    # Findings cannot reflect advisories published after it.
+    grype_db_built = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Hash of the package/vulnerability/location set last applied from the Grype report;
+    # lets re-processing skip unchanged image links and locations.
+    grype_fingerprint = models.CharField(max_length=64, null=True, blank=True)
     vulnerability_summary = models.JSONField(null=True, blank=True)
     scan_status = models.CharField(
         max_length=32,
@@ -234,7 +247,12 @@ class ScanRun(models.Model):
 
 
 class ScanArtifact(models.Model):
-    """Metadata for raw scanner payloads stored outside the operational tables."""
+    """A raw scanner report stored in Django storage (see core.services.scan_artifacts).
+
+    ``checksum`` is the sha256 of the canonical uncompressed JSON, ``size_bytes``
+    the stored (possibly compressed) size. ``created_at`` is refreshed when a
+    scan produces identical content again, so it orders reports by recency.
+    """
     KIND_CHOICES = [('sbom', 'SBOM'), ('grype', 'Grype')]
     uuid = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     image = models.ForeignKey(Image, on_delete=models.CASCADE, related_name='scan_artifacts')
@@ -384,6 +402,27 @@ class Vulnerability(models.Model):
 
     def __str__(self):
         return f"{self.vulnerability_id} ({self.severity})"
+
+
+class VulnerabilityAlias(models.Model):
+    """Another identifier for the same vulnerability (e.g. the CVE behind a GHSA).
+
+    Filled from Grype's ``relatedVulnerabilities``, so a feed that names a
+    vulnerability by one ID (CISA KEV uses CVEs) still matches a finding the
+    scanner reported under another (GitHub advisories for language packages).
+    Aliases are stored upper-case.
+    """
+    vulnerability = models.ForeignKey(Vulnerability, on_delete=models.CASCADE, related_name='aliases')
+    alias = models.CharField(max_length=255, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['vulnerability', 'alias'], name='unique_vulnerability_alias'),
+        ]
+
+    def __str__(self):
+        return f"{self.vulnerability.vulnerability_id} = {self.alias}"
 
 
 class RiskAcceptance(models.Model):

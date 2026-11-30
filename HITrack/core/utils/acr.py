@@ -15,6 +15,7 @@ from typing import Generator, List, Optional, Tuple
 # Third-party imports
 import requests
 
+from .docker_digest import digest_from_docker_pull
 from .helm import extract_images_from_chart_blob
 
 logger = logging.getLogger(__name__)
@@ -283,35 +284,6 @@ def get_acr_image_digest(registry_url: str, token: str, image_ref: str) -> str:
         logger.warning(f"Failed to get digest from ACR API for {image_ref}: {str(e)}")
         logger.info("Trying to get digest using Docker inspect...")
         
-        try:
-            # Fallback to Docker inspect for public images
-            import subprocess
-            import json
-            
-            # Pull the image first
-            subprocess.run(["docker", "pull", image_ref], capture_output=True, check=True)
-            
-            # Get image digest using Docker inspect
-            result = subprocess.run(
-                ["docker", "inspect", image_ref],
-                capture_output=True,
-                check=True,
-                text=True
-            )
-            
-            inspect_data = json.loads(result.stdout)
-            if inspect_data and len(inspect_data) > 0:
-                repo_digests = inspect_data[0].get('RepoDigests', [])
-                if repo_digests:
-                    digest = repo_digests[0].split('@')[1]
-                    logger.info(f"Successfully got digest {digest} using Docker inspect")
-                    return digest
-            
-            logger.warning(f"Could not get digest for image {image_ref} using Docker inspect")
-            return None
-            
-        except Exception as docker_error:
-            logger.error(f"Failed to get digest using Docker inspect for {image_ref}: {str(docker_error)}")
-            return None
+        return digest_from_docker_pull(image_ref)
             
     return None

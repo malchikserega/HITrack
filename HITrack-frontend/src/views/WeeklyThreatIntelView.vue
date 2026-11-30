@@ -42,7 +42,10 @@
             <v-card-text>
               <div class="summary-card__label">Historical only</div>
               <div class="summary-card__value">{{ exposureCounts.historical }}</div>
-              <div class="summary-card__hint">Known before, absent from current images</div>
+              <div class="summary-card__hint">
+                Known before, absent from current images<span v-if="exposureCounts.package_present">
+                  · {{ exposureCounts.package_present }} malicious-package name match(es)</span>
+              </div>
             </v-card-text>
           </v-card>
         </v-col>
@@ -212,6 +215,19 @@
                     </template>
                     <span>{{ presentTooltip }}</span>
                   </v-tooltip>
+                  <v-tooltip v-else-if="item.match_status === 'package_present'" location="top">
+                    <template #activator="{ props }">
+                      <v-chip
+                        v-bind="props"
+                        size="small"
+                        color="warning"
+                        variant="tonal"
+                      >
+                        Package present
+                      </v-chip>
+                    </template>
+                    <span>{{ packagePresentTooltip }}</span>
+                  </v-tooltip>
                   <v-tooltip v-else location="top">
                     <template #activator="{ props }">
                       <v-chip
@@ -312,6 +328,7 @@ const exposureCounts = ref({
   confirmed_present: 0,
   historical: 0,
   not_confirmed: 0,
+  package_present: 0,
   affected_components: 0,
 })
 
@@ -379,6 +396,7 @@ const unavailableSources = computed(() => Object.entries(sourceStatus.value)
   .map(([source]) => source === 'cisa_kev' ? 'CISA KEV' : source === 'supply_chain' ? 'GitHub / OSV' : 'HITrack'))
 
 const relevantTooltip = 'Matched in HITrack historical data at least once.'
+const packagePresentTooltip = 'A package this malicious-package advisory names is installed in a current image; its version is not listed as affected. Review it.'
 const presentTooltip = 'Confirmed by scanner evidence for the listed component version in at least one current image.'
 
 const getAttributeChips = (item: WeeklyThreatIntelListItem) => {

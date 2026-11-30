@@ -9,9 +9,10 @@ from core.models import (
 )
 from core.serializers import ImageSerializer
 from core.utils.image_vulnerability_summary import build_grype_vulnerability_summary
+from core.tests.report_storage import TempMediaMixin, attach_reports
 
 
-class ImageDetailMetricsTests(TestCase):
+class ImageDetailMetricsTests(TempMediaMixin, TestCase):
     def setUp(self):
         self.image = Image.objects.create(name='registry.example.com/service:1.0.0')
         self.critical = Vulnerability.objects.create(
@@ -132,9 +133,9 @@ class ImageDetailMetricsTests(TestCase):
                 'vulnerability': {'id': 'CVE-2025-9999', 'severity': 'HIGH'},
             }],
         }
-        self.image.grype_data = grype_data
+        attach_reports(self.image, grype=grype_data)
         self.image.vulnerability_summary = {'schema_version': 1, 'findings': 1}
-        self.image.save(update_fields=['grype_data', 'vulnerability_summary'])
+        self.image.save(update_fields=['vulnerability_summary'])
 
         data = ImageSerializer(self.image).data
         self.assertEqual(data['vulnerability_breakdown'][0]['key'], 'dotnet')

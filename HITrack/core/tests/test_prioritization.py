@@ -9,14 +9,15 @@ from core.models import (
     RiskAcceptance, ScanRun, Vulnerability,
 )
 from core.utils.prioritization import build_prioritization_payload
+from core.tests.report_storage import TempMediaMixin, attach_reports
 
 
-class PrioritizationAnalyticsTests(TestCase):
+class PrioritizationAnalyticsTests(TempMediaMixin, TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user(username='admin')
-        image = Image.objects.create(
-            name='registry.example/app:1', scan_status='success',
-            sbom_data={'artifacts': []}, grype_data={'matches': []},
+        image = attach_reports(
+            Image.objects.create(name='registry.example/app:1', scan_status='success'),
+            sbom={'artifacts': []}, grype={'matches': []},
         )
         # Legacy/ambiguous component types must still be classified from PURL.
         component = Component.objects.create(name='Newtonsoft.Json', type='unknown')

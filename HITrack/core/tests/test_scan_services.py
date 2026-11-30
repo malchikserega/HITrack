@@ -1,3 +1,4 @@
+import hashlib
 from tempfile import TemporaryDirectory
 
 from django.test import TestCase, override_settings
@@ -71,8 +72,10 @@ class ScanRunServiceTests(TestCase):
 
         self.assertEqual(first.pk, second.pk)
         self.assertNotEqual(first.pk, changed.pk)
-        self.assertEqual(first.size_bytes, len(b'{"artifacts":[{"name":"curl"}]}'))
-        self.assertTrue(first.storage_key.endswith(f'{first.checksum}.json'))
+        # Checksum over the canonical uncompressed JSON; size is the stored (gzip) size.
+        self.assertEqual(first.checksum, hashlib.sha256(b'{"artifacts":[{"name":"curl"}]}').hexdigest())
+        self.assertTrue(first.storage_key.endswith(f'{first.checksum}.json.gz'))
+        self.assertGreater(first.size_bytes, 0)
 
 
 class PurlIdentityTests(TestCase):

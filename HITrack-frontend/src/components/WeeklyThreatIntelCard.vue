@@ -197,6 +197,19 @@
                       </template>
                       <span>{{ presentTooltip }}</span>
                     </v-tooltip>
+                    <v-tooltip v-else-if="entry.match_status === 'package_present'" location="top">
+                      <template #activator="{ props }">
+                        <v-chip
+                          v-bind="props"
+                          size="x-small"
+                          color="warning"
+                          variant="tonal"
+                        >
+                          Package present
+                        </v-chip>
+                      </template>
+                      <span>{{ packagePresentTooltip }}</span>
+                    </v-tooltip>
                     <v-tooltip v-else-if="entry.relevant_in_hitrack" location="top">
                       <template #activator="{ props }">
                         <v-chip
@@ -339,6 +352,19 @@
                       </template>
                       <span>{{ presentTooltip }}</span>
                     </v-tooltip>
+                    <v-tooltip v-else-if="entry.match_status === 'package_present'" location="top">
+                      <template #activator="{ props }">
+                        <v-chip
+                          v-bind="props"
+                          size="x-small"
+                          color="warning"
+                          variant="tonal"
+                        >
+                          Package present
+                        </v-chip>
+                      </template>
+                      <span>{{ packagePresentTooltip }}</span>
+                    </v-tooltip>
                     <v-tooltip v-else-if="entry.relevant_in_hitrack" location="top">
                       <template #activator="{ props }">
                         <v-chip
@@ -427,6 +453,7 @@ interface KevThreatEntry {
   url?: string | null
   relevant_in_hitrack?: boolean
   currently_present?: boolean
+  match_status?: string | null
   target_uuid?: string | null
   matched_identifier?: string | null
   matched_by?: string | null
@@ -452,6 +479,7 @@ interface SupplyChainEntry {
   tags?: string[]
   relevant_in_hitrack?: boolean
   currently_present?: boolean
+  match_status?: string | null
   target_uuid?: string | null
   matched_identifier?: string | null
   matched_by?: string | null
@@ -510,6 +538,7 @@ const observedTooltip = 'Vulnerabilities first seen in HITrack during the curren
 const kevTooltip = 'New entries added to the official CISA Known Exploited Vulnerabilities catalog this week.'
 const supplyChainTooltip = 'New weekly package or malware advisories from external supply-chain sources such as GitHub Advisory data and OSV.'
 const relevantTooltip = 'This advisory matches a HITrack vulnerability record. A Historical badge means no current image is linked to it.'
+const packagePresentTooltip = 'A package this malicious-package advisory names is installed in a current image; its version is not listed as affected. Review it.'
 const presentTooltip = 'Scanner evidence confirms this vulnerability on an exact component version in at least one current image.'
 
 const getThreatIntelMatchSummary = (

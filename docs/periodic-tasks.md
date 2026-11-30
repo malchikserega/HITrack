@@ -22,16 +22,20 @@ This is a starting point, not a universal retention or capacity policy:
 
 | Task | Example cadence | Purpose |
 | --- | --- | --- |
-| `Sync JFrog Repositories` | daily, before tag discovery | Discover new JFrog repo keys, applications, and charts. Omit when JFrog is not used. |
+| `Sync JFrog Repositories` | daily, before tag discovery (02:30 UTC tracked-key run installed automatically) | Discover new JFrog repo keys, applications, and charts. Omit when JFrog is not used. |
 | `Periodic Repository Scan` | daily or every few hours | Select tags for all active repositories and queue their processing. |
 | `Update Critical Vulnerability Details` | daily | Refresh stale or missing critical/high-priority external details. |
 | `Retry Incomplete Vulnerability Enrichment` | daily, installed automatically | Retry only source-lagged partial/failed CVE and GHSA records after six hours. |
 | `Update All Vulnerability Details` | weekly | Refresh other supported vulnerability details in batches. Adjust for external API limits. |
 | `Update CISA KEV Vulnerabilities` | daily | Refresh CISA KEV flags. |
 | `Collect Weekly Threat Intel Snapshot` | daily | Persist the current rolling-week view and apply snapshot retention. |
-| `Collect Root Cause Analytics Snapshot` | daily, after scans | Refresh shared-component and base-lineage analytics and cleanup old snapshots. |
+| `Collect Root Cause Analytics Snapshot` | daily, after scans (05:30 UTC, installed automatically) | Refresh shared-component and base-lineage analytics and cleanup old snapshots. |
 | `Update All Components Latest Versions` | monthly | Refresh latest-version metadata; records updated in the last 30 days are skipped. |
 | `Cleanup Old Vulnerability Data` | weekly | Delete stale enrichment details only for vulnerabilities with no linked components. |
+| `Rescan Current Images` | weekly (Sun 03:00 UTC), installed automatically | Re-run Grype from the stored SBOM, without pulling, for images on the currently selected tags and every image attached to a Cluster or Release. |
+| `Rematch Images For Threat Intel` | daily (02:45 UTC), installed automatically | Re-match images built against an older Grype database when new KEV or malicious-package intelligence arrives. |
+| `Prune Scan Artifacts` | daily (06:15 UTC), installed automatically | Delete stored SBOM/Grype report files beyond `HITRACK_SCAN_ARTIFACT_RETENTION` per image and kind. |
+| `Refresh Dashboard Analytics` | every 5 minutes, installed automatically | Precompute the dashboard risk rankings and fixability analytics; the dashboard serves the stored copy and computes on the request only when none is stored. |
 
 For example, schedule JFrog discovery at 01:00 and repository tag scanning at 02:00 so newly created repositories are active before tags are listed.
 

@@ -691,7 +691,10 @@ class ImageSerializer(serializers.ModelSerializer):
         # Legacy images predate compact summaries. Their raw Grype payload is
         # authoritative and image-scoped; deriving from global CVV links can
         # leak findings between images sharing the same component version.
-        grype_data = getattr(obj, 'grype_data', None)
+        grype_data = None
+        if getattr(obj, 'grype_artifact_id', None):
+            from .services.scan_artifacts import load_image_report
+            grype_data = load_image_report(obj, 'grype')
         if isinstance(grype_data, dict) and isinstance(grype_data.get('matches'), list):
             summary = {
                 **build_grype_vulnerability_summary(grype_data),
@@ -887,17 +890,13 @@ class ImageSerializer(serializers.ModelSerializer):
     def get_has_sbom(self, obj):
         if hasattr(obj, 'has_sbom'):
             return obj.has_sbom
-        if 'sbom_data' in obj.__dict__:
-            return bool(obj.sbom_data)
-        return Image.objects.filter(pk=obj.pk, sbom_data__isnull=False).exists()
+        return obj.sbom_artifact_id is not None
 
     @extend_schema_field(serializers.BooleanField())
     def get_has_grype(self, obj):
         if hasattr(obj, 'has_grype'):
             return obj.has_grype
-        if 'grype_data' in obj.__dict__:
-            return bool(obj.grype_data)
-        return Image.objects.filter(pk=obj.pk, grype_data__isnull=False).exists()
+        return obj.grype_artifact_id is not None
 
     @extend_schema_field(serializers.DictField())
     def get_repository_info(self, obj):
@@ -954,29 +953,15 @@ class ImageListSerializer(serializers.ModelSerializer):
 
     @extend_schema_field(serializers.BooleanField())
     def get_has_sbom(self, obj):
-        # Use annotated field if available (from optimized queryset)
-        # This avoids loading large sbom_data JSON into memory
         if hasattr(obj, 'has_sbom'):
             return obj.has_sbom
-        # Fallback: check without loading full data (will trigger DB query if deferred)
-        try:
-            # If field is deferred, this will query DB, but only check existence
-            return obj.sbom_data is not None
-        except:
-            return False
+        return obj.sbom_artifact_id is not None
 
     @extend_schema_field(serializers.BooleanField())
     def get_has_grype(self, obj):
-        # Use annotated field if available (from optimized queryset)
-        # This avoids loading large grype_data JSON into memory
         if hasattr(obj, 'has_grype'):
             return obj.has_grype
-        # Fallback: check without loading full data (will trigger DB query if deferred)
-        try:
-            # If field is deferred, this will query DB, but only check existence
-            return obj.grype_data is not None
-        except:
-            return False
+        return obj.grype_artifact_id is not None
 
     @extend_schema_field(serializers.IntegerField())
     def get_findings(self, obj):
@@ -1086,13 +1071,13 @@ class ImageComparisonVariantSerializer(serializers.ModelSerializer):
     def get_has_sbom(self, obj):
         if hasattr(obj, 'has_sbom'):
             return obj.has_sbom
-        return bool(getattr(obj, 'sbom_data', None))
+        return obj.sbom_artifact_id is not None
 
     @extend_schema_field(serializers.BooleanField())
     def get_has_grype(self, obj):
         if hasattr(obj, 'has_grype'):
             return obj.has_grype
-        return bool(getattr(obj, 'grype_data', None))
+        return obj.grype_artifact_id is not None
 
     @extend_schema_field(serializers.IntegerField())
     def get_findings(self, obj):
@@ -1166,7 +1151,9 @@ class RootCauseVulnerabilityPreviewSerializer(serializers.Serializer):
 
 
 class SharedRootCauseSerializer(serializers.Serializer):
-    uuid = serializers.CharField()
+    # The component version UUID. Snapshot rows have their own primary key in
+    # `uuid`, so read `component_version_uuid` when the source is a snapshot row.
+    uuid = serializers.SerializerMethodField()
     component_uuid = serializers.CharField()
     component_name = serializers.CharField()
     version = serializers.CharField()
@@ -1188,6 +1175,11 @@ class SharedRootCauseSerializer(serializers.Serializer):
     latest_seen_at = serializers.DateTimeField(allow_null=True)
     repositories_preview = RootCauseRepositoryPreviewSerializer(many=True)
     vulnerabilities_preview = RootCauseVulnerabilityPreviewSerializer(many=True)
+
+    def get_uuid(self, obj):
+        if isinstance(obj, dict):
+            return str(obj.get('component_version_uuid') or obj['uuid'])
+        return str(getattr(obj, 'component_version_uuid', None) or obj.uuid)
 
 
 class SharedRootCausePreviewSerializer(serializers.Serializer):
@@ -1270,19 +1262,13 @@ class VulnerabilityAffectedImageSerializer(serializers.ModelSerializer):
     def get_has_sbom(self, obj):
         if hasattr(obj, 'has_sbom'):
             return obj.has_sbom
-        try:
-            return obj.sbom_data is not None
-        except Exception:
-            return False
+        return obj.sbom_artifact_id is not None
 
     @extend_schema_field(serializers.BooleanField())
     def get_has_grype(self, obj):
         if hasattr(obj, 'has_grype'):
             return obj.has_grype
-        try:
-            return obj.grype_data is not None
-        except Exception:
-            return False
+        return obj.grype_artifact_id is not None
 
     @extend_schema_field(serializers.ListField(child=VulnerabilityImageRepositoryTagSerializer()))
     def get_repository_tags(self, obj):
@@ -1742,9 +1728,7 @@ class ImageDropdownSerializer(serializers.ModelSerializer):
     def get_has_sbom(self, obj):
         if hasattr(obj, 'has_sbom'):
             return obj.has_sbom
-        if 'sbom_data' not in obj.__dict__:
-            return Image.objects.filter(pk=obj.pk, sbom_data__isnull=False).exists()
-        return bool(obj.sbom_data)
+        return obj.sbom_artifact_id is not None
 
 
 class ReleaseSerializer(serializers.ModelSerializer):

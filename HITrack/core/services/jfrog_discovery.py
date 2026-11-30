@@ -194,8 +194,25 @@ def sync_jfrog_registry_repositories(
     catalog_page_size=500,
     max_projects_per_repo_key=None,
     batch_size=500,
+    repo_keys=None,
+    activate_new_package_types=None,
 ):
-    """Synchronize all discoverable JFrog applications for one registry."""
+    """Synchronize discoverable JFrog applications for one registry.
+
+    ``activate_new_package_types`` (e.g. ``['helm']``) narrows ``activate_new``
+    to those package types: other newly discovered projects are created
+    inactive, visible for review but not scanned. Existing repositories never
+    change status.
+
+    ``repo_keys`` restricts discovery to those Artifactory repository keys.
+    Every project inside a selected key is still imported (whole-repository
+    import); keys outside the list are never walked, so a scheduled sync cannot
+    silently activate unrelated dev/unstable repositories. ``None`` keeps the
+    historical behaviour of walking every docker/helm key on the instance.
+    """
+    # The discovery loop below reuses the local name `repo_keys` for the API
+    # response, so keep the caller's selection under its own name.
+    requested_keys = None if repo_keys is None else list(repo_keys)
     if registry.provider != 'jfrog':
         raise ValueError('registry must use the jfrog provider')
     if not registry.api_url:
@@ -242,6 +259,16 @@ def sync_jfrog_registry_repositories(
     # Artifactory should not return duplicates, but de-duplicating makes retries
     # deterministic if a virtual repository appears more than once.
     discovered_keys = list(OrderedDict.fromkeys(discovered_keys))
+    if requested_keys is not None:
+        wanted = {str(key).strip().strip('/') for key in requested_keys if str(key or '').strip()}
+        found = {repo_key for repo_key, _package_type in discovered_keys}
+        for missing in sorted(wanted - found):
+            errors.append({
+                'scope': 'repo_key',
+                'repo_key': missing,
+                'error': 'requested repository key was not returned by Artifactory',
+            })
+        discovered_keys = [item for item in discovered_keys if item[0] in wanted]
     specs = []
     successful_keys = 0
     for repo_key, package_type in discovered_keys:
@@ -276,7 +303,10 @@ def sync_jfrog_registry_repositories(
                     repo_key,
                     project,
                     package_type,
-                    activate_new,
+                    activate_new and (
+                        activate_new_package_types is None
+                        or package_type in activate_new_package_types
+                    ),
                 ))
             except ValueError as exc:
                 errors.append({

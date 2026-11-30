@@ -169,11 +169,11 @@ def build_scan_freshness(*, stale_days=30, limit=20):
     images = list(Image.objects.annotate(
         last_successful_scan=Subquery(latest_success.values('finished_at')[:1]),
         has_sbom=Case(
-            When(sbom_data__isnull=False, then=Value(True)),
+            When(sbom_artifact__isnull=False, then=Value(True)),
             default=Value(False), output_field=BooleanField(),
         ),
         has_grype=Case(
-            When(grype_data__isnull=False, then=Value(True)),
+            When(grype_artifact__isnull=False, then=Value(True)),
             default=Value(False), output_field=BooleanField(),
         ),
     ).values(

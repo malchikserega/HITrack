@@ -47,10 +47,8 @@ from .utils.threat_intel import get_dashboard_weekly_threat_intel
 from .utils.image_vulnerability_summary import build_grype_vulnerability_summary
 from .utils.prioritization import build_prioritization_payload
 from .utils.analytics import (
-    build_dashboard_fixability_analytics,
     build_base_lineage_grouped_queryset,
     build_base_lineage_image_queryset,
-    build_dashboard_risk_rankings,
     build_shared_root_cause_queryset,
     build_release_delta_summary,
     get_latest_root_cause_analytics_snapshots,
@@ -258,7 +256,7 @@ def _images_ready_for_rescan_count():
     """Images with an SBOM that are not live-scanning (stale pending/in_process count as ready)."""
     from .services.scans import live_active_images
 
-    images_with_sbom = Image.objects.filter(sbom_data__isnull=False).exclude(sbom_data={})
+    images_with_sbom = Image.objects.filter(sbom_artifact__isnull=False)
     return images_with_sbom.exclude(
         uuid__in=live_active_images(images_with_sbom).values('uuid')
     ).count()
@@ -689,10 +687,9 @@ def _build_dashboard_threat_intel_payload():
 
 
 def _build_dashboard_analytics_payload():
-    return {
-        'risk_rankings': build_dashboard_risk_rankings(limit=5),
-        'fixability_analytics': build_dashboard_fixability_analytics(),
-    }
+    from .services.dashboard_analytics import get_dashboard_analytics
+
+    return get_dashboard_analytics()
 
 
 def _build_dashboard_root_causes_payload():
@@ -1372,18 +1369,18 @@ def _build_optimized_image_list_queryset(queryset):
             distinct=True
         ),
         has_sbom=Case(
-            When(sbom_data__isnull=False, then=True),
+            When(sbom_artifact__isnull=False, then=True),
             default=False,
             output_field=BooleanField()
         ),
         has_grype=Case(
-            When(grype_data__isnull=False, then=True),
+            When(grype_artifact__isnull=False, then=True),
             default=False,
             output_field=BooleanField()
         )
     ).prefetch_related(
         'repository_tags__repository'
-    ).defer('sbom_data', 'grype_data')
+    )
 
 
 def _image_list_needs_metric_ordering(ordering):
@@ -1410,20 +1407,21 @@ def _build_lightweight_image_list_queryset(queryset):
         'os_eol_message',
         'os_eol_checked_at',
         'vulnerability_summary',
+        'grype_artifact',
         'created_at',
         'updated_at',
     ).annotate(
         has_sbom=Case(
-            When(sbom_data__isnull=False, then=True),
+            When(sbom_artifact__isnull=False, then=True),
             default=False,
             output_field=BooleanField()
         ),
         has_grype=Case(
-            When(grype_data__isnull=False, then=True),
+            When(grype_artifact__isnull=False, then=True),
             default=False,
             output_field=BooleanField()
         )
-    ).defer('sbom_data', 'grype_data')
+    )
 
 
 def _hydrate_image_list_page_metrics(images):
@@ -1491,11 +1489,11 @@ def _hydrate_image_list_page_metrics(images):
 def _build_image_dropdown_queryset(queryset):
     return queryset.only('uuid', 'name').annotate(
         has_sbom=Case(
-            When(sbom_data__isnull=False, then=True),
+            When(sbom_artifact__isnull=False, then=True),
             default=False,
             output_field=BooleanField()
         )
-    ).defer('sbom_data', 'grype_data')
+    )
 
 
 def _component_version_list_needs_metric_ordering(ordering):
@@ -1654,12 +1652,12 @@ def _build_vulnerability_image_queryset(queryset, vulnerability):
 
     return queryset.annotate(
         has_sbom=Case(
-            When(sbom_data__isnull=False, then=True),
+            When(sbom_artifact__isnull=False, then=True),
             default=False,
             output_field=BooleanField()
         ),
         has_grype=Case(
-            When(grype_data__isnull=False, then=True),
+            When(grype_artifact__isnull=False, then=True),
             default=False,
             output_field=BooleanField()
         )
@@ -1670,7 +1668,7 @@ def _build_vulnerability_image_queryset(queryset, vulnerability):
         'name',
         'digest',
         'scan_status',
-    ).defer('sbom_data', 'grype_data')
+    )
 
 
 def _with_repository_scan_status_annotations(queryset):
@@ -2478,7 +2476,7 @@ class RepositoryTagViewSet(BaseViewSet):
         for image in images:
             if not image_scan_is_active(image):
                 image.scan_status = 'pending'
-                image.save()
+                image.save(update_fields=['scan_status', 'updated_at'])
                 repo_tag = image.repository_tags.first()
                 art_type = repo_tag.repository.repository_type if repo_tag else 'docker'
                 task = generate_sbom_and_create_components.apply_async(
@@ -2514,9 +2512,7 @@ class RepositoryTagViewSet(BaseViewSet):
         Skips images that are already being scanned, but continues with others.
         """
         tag = self.get_object()
-        images = tag.images.filter(
-            sbom_data__isnull=False
-        ).exclude(sbom_data={})
+        images = tag.images.filter(sbom_artifact__isnull=False)
         
         if not images.exists():
             return Response(
@@ -2545,7 +2541,7 @@ class RepositoryTagViewSet(BaseViewSet):
         for image in available_images:
             # Set status to pending to prevent duplicate scans
             image.scan_status = 'pending'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             task = scan_image_with_grype.delay(str(image.uuid))
             child_task_ids.append(task.id)
             started += 1
@@ -2673,18 +2669,18 @@ class ImageViewSet(BaseViewSet):
             queryset = queryset.annotate(
                 components_count=Count('component_versions', distinct=True),
                 has_sbom=Case(
-                    When(sbom_data__isnull=False, then=True),
+                    When(sbom_artifact__isnull=False, then=True),
                     default=False,
                     output_field=BooleanField()
                 ),
                 has_grype=Case(
-                    When(grype_data__isnull=False, then=True),
+                    When(grype_artifact__isnull=False, then=True),
                     default=False,
                     output_field=BooleanField()
                 )
             ).prefetch_related(
                 'repository_tags__repository'
-            ).defer('sbom_data', 'grype_data')
+            )
         
         return queryset
 
@@ -2916,8 +2912,12 @@ class ImageViewSet(BaseViewSet):
         self.filter_backends = original_filter_backends
         
         summary = image.vulnerability_summary if isinstance(image.vulnerability_summary, dict) else {}
-        if summary.get('schema_version') != 2 and isinstance(image.grype_data, dict):
-            summary = build_grype_vulnerability_summary(image.grype_data)
+        if summary.get('schema_version') != 2 and image.grype_artifact_id:
+            from .services.scan_artifacts import load_image_report
+            grype_report = load_image_report(image, 'grype')
+            if isinstance(grype_report, dict):
+                summary = build_grype_vulnerability_summary(grype_report)
+            del grype_report
         fix_summary = summary.get('vulnerability_fixes', {})
         has_scoped_fix_data = isinstance(fix_summary, dict) and summary.get('schema_version') == 2
 
@@ -3068,7 +3068,7 @@ class ImageViewSet(BaseViewSet):
                 status=status.HTTP_409_CONFLICT
             )
         image.scan_status = 'pending'
-        image.save()
+        image.save(update_fields=['scan_status', 'updated_at'])
         try:
             repo_tag = image.repository_tags.first()
             if repo_tag:
@@ -3090,25 +3090,41 @@ class ImageViewSet(BaseViewSet):
             })
         except Exception as e:
             image.scan_status = 'error'
-            image.save()
+            image.save(update_fields=['scan_status', 'updated_at'])
             return Response(
                 {'error': str(e)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
+    def _stored_report_response(self, kind, missing_message):
+        from django.core.files.storage import default_storage
+        from django.http import StreamingHttpResponse
+
+        from .services.scan_artifacts import current_report_artifact, open_artifact
+
+        image = self.get_object()
+        artifact = current_report_artifact(image, kind)
+        if artifact is not None and not default_storage.exists(artifact.storage_key):
+            logger.error('Stored %s report %s of image %s is missing', kind, artifact.storage_key, image.pk)
+            artifact = None
+        if artifact is None:
+            return Response({'error': missing_message}, status=404)
+
+        # Reports reach hundreds of megabytes: stream the stored JSON instead of
+        # parsing and re-rendering it.
+        def chunks():
+            with open_artifact(artifact) as stream:
+                yield from iter(lambda: stream.read(256 * 1024), b'')
+
+        return StreamingHttpResponse(chunks(), content_type='application/json')
+
     @action(detail=True, methods=['get'])
     def sbom(self, request, uuid=None):
-        image = self.get_object()
-        if image.sbom_data:
-            return Response(image.sbom_data)
-        return Response({'error': 'No SBOM data available.'}, status=404)
+        return self._stored_report_response('sbom', 'No SBOM data available.')
 
     @action(detail=True, methods=['get'])
     def grype(self, request, uuid=None):
-        image = self.get_object()
-        if image.grype_data:
-            return Response(image.grype_data)
-        return Response({'error': 'No Grype data available.'}, status=404)
+        return self._stored_report_response('grype', 'No Grype data available.')
 
     @action(detail=True, methods=['get'], url_path='components')
     def components(self, request, uuid=None):
@@ -3183,7 +3199,7 @@ class ImageViewSet(BaseViewSet):
         Re-analyze SBOM for this image using Grype.
         """
         image = self.get_object()
-        if not image.sbom_data:
+        if not image.sbom_artifact_id:
             return Response({'error': 'No SBOM data available for this image.'}, status=400)
         from .services.scans import image_scan_is_active
         if image_scan_is_active(image):
@@ -3692,6 +3708,7 @@ class ClusterViewSet(BaseViewSet):
     @action(detail=True, methods=['post'], url_path='attach-images')
     def attach_images(self, request, uuid=None):
         from .services.clusters import (
+            INVALID_IMAGE_REFERENCE,
             find_existing_image,
             find_registry_for_reference,
             normalize_image_reference,
@@ -3715,8 +3732,10 @@ class ClusterViewSet(BaseViewSet):
         for raw_value in values:
             try:
                 reference = normalize_image_reference(raw_value)
-            except ValueError as exc:
-                results.append({'reference': str(raw_value or '').strip(), 'status': 'invalid', 'error': str(exc)})
+            except ValueError:
+                # A constant message: exception text is never returned to API clients.
+                results.append({'reference': str(raw_value or '').strip(), 'status': 'invalid',
+                                'error': INVALID_IMAGE_REFERENCE})
                 continue
             key = reference.lower()
             if key in seen:
@@ -3770,6 +3789,99 @@ class ClusterViewSet(BaseViewSet):
         if not deleted:
             return Response({'error': 'Image is not attached to this cluster.'}, status=404)
         return Response(status=204)
+
+    @action(detail=True, methods=['post'], url_path='sync-images')
+    def sync_images(self, request, uuid=None):
+        """Make the cluster inventory exactly the posted image references.
+
+        Intended for automated feeders (e.g. ``kubectl get pods -A -o
+        jsonpath='{..image}'``): new references are attached (created when
+        unknown, unless ``create_missing`` is false), references no longer
+        posted are detached, and images that have never been scanned
+        successfully are queued for scanning (unless ``scan_new`` is false).
+        Detaching keeps the image and its scan history. An empty list is
+        refused unless ``allow_empty`` is true, so a broken feeder cannot wipe
+        an inventory by accident.
+        """
+        from .services.clusters import (
+            INVALID_IMAGE_REFERENCE,
+            find_existing_image,
+            find_registry_for_reference,
+            normalize_image_reference,
+        )
+        from .services.scans import image_scan_is_active
+        from .tasks import _has_completed_image_scan, generate_sbom_and_create_components
+
+        values = self._image_values(request)
+        if values is None:
+            return Response({'images': ['Must be a list or newline-delimited string.']}, status=400)
+        create_missing = bool(request.data.get('create_missing', True))
+        scan_new = bool(request.data.get('scan_new', True))
+        allow_empty = bool(request.data.get('allow_empty', False))
+
+        references, invalid, seen = [], [], set()
+        for raw_value in values:
+            if not str(raw_value or '').strip():
+                continue
+            try:
+                reference = normalize_image_reference(raw_value)
+            except ValueError:
+                invalid.append({'reference': str(raw_value).strip(), 'error': INVALID_IMAGE_REFERENCE})
+                continue
+            if reference.lower() not in seen:
+                seen.add(reference.lower())
+                references.append(reference)
+        if not references and not allow_empty:
+            return Response(
+                {'error': 'No valid image references posted; pass allow_empty=true to clear the inventory.',
+                 'invalid': invalid},
+                status=400,
+            )
+
+        cluster = self.get_object()
+        counts = {'attached': 0, 'already_attached': 0, 'created': 0, 'missing': 0, 'detached': 0}
+        kept_image_ids, missing, scheduled = set(), [], []
+        with transaction.atomic():
+            for reference in references:
+                image = find_existing_image(reference)
+                registry = find_registry_for_reference(reference)
+                if image is None:
+                    if not create_missing:
+                        counts['missing'] += 1
+                        missing.append(reference)
+                        continue
+                    image = Image.objects.create(
+                        name=reference, artifact_reference=reference, container_registry=registry,
+                    )
+                    counts['created'] += 1
+                elif registry and image.container_registry_id is None:
+                    image.container_registry = registry
+                    image.save(update_fields=['container_registry', 'updated_at'])
+                _link, attached = ClusterImage.objects.get_or_create(
+                    cluster=cluster, image=image, defaults={'source_reference': reference},
+                )
+                counts['attached' if attached else 'already_attached'] += 1
+                kept_image_ids.add(image.pk)
+            counts['detached'], _ = (
+                ClusterImage.objects.filter(cluster=cluster).exclude(image_id__in=kept_image_ids).delete()
+            )
+
+        if scan_new:
+            for image in Image.objects.filter(pk__in=kept_image_ids):
+                if _has_completed_image_scan(image) or image_scan_is_active(image):
+                    continue
+                Image.objects.filter(pk=image.pk).update(scan_status='pending', updated_at=timezone.now())
+                task = generate_sbom_and_create_components.delay(str(image.uuid), 'docker')
+                scheduled.append({'image_uuid': str(image.uuid), 'task_id': task.id})
+
+        return Response({
+            'cluster': {'uuid': str(cluster.uuid), 'name': cluster.name},
+            'summary': {**counts, 'inventory_size': len(kept_image_ids), 'scans_scheduled': len(scheduled),
+                        'invalid': len(invalid)},
+            'missing': missing,
+            'invalid': invalid,
+            'scheduled': scheduled,
+        })
 
 
 class ReleaseViewSet(BaseViewSet):
@@ -4609,7 +4721,7 @@ class StatsViewSet(viewsets.ViewSet):
     def dashboard_threat_intel(self, request):
         return Response(_build_dashboard_threat_intel_payload())
 
-    @method_decorator(cache_page(60))
+    # Served from the copy the "Refresh Dashboard Analytics" task stores.
     @action(detail=False, methods=['get'], url_path='dashboard-analytics')
     def dashboard_analytics(self, request):
         return Response(_build_dashboard_analytics_payload())
@@ -4662,7 +4774,9 @@ class StatsViewSet(viewsets.ViewSet):
             'historical': sum(
                 1 for row in rows
                 if row.get('relevant_in_hitrack') and not row.get('currently_present')
+                and row.get('match_status') != 'package_present'
             ),
+            'package_present': sum(1 for row in rows if row.get('match_status') == 'package_present'),
             'not_confirmed': sum(1 for row in rows if not row.get('relevant_in_hitrack')),
             'affected_components': len({
                 component.get('component_version_uuid')
@@ -5425,7 +5539,7 @@ class ComponentMatrixView(APIView):
             # per image/per component version.
             images_for_tags = Image.objects.filter(
                 repository_tags__pk__in=col_label_by_tag_pk.keys(),
-                sbom_data__isnull=False,
+                sbom_artifact__isnull=False,
             ).prefetch_related(
                 'repository_tags',
                 'component_versions',
@@ -5452,7 +5566,7 @@ class ComponentMatrixView(APIView):
             # Get all relevant images with SBOM in one query
             images = Image.objects.filter(
                 uuid__in=image_uuids,
-                sbom_data__isnull=False
+                sbom_artifact__isnull=False
             ).prefetch_related(
                 'component_versions',
                 'component_versions__component',
@@ -6086,14 +6200,12 @@ class TestTaskViewSet(viewsets.ViewSet):
             # Get stats on images with SBOM
             total_images = Image.objects.count()
             images_with_sbom = Image.objects.filter(
-                Q(sbom_data__isnull=False) & 
-                ~Q(sbom_data={})
+                Q(sbom_artifact__isnull=False)
             ).count()
             
             # Count by scan status
             status_counts = Image.objects.filter(
-                Q(sbom_data__isnull=False) & 
-                ~Q(sbom_data={})
+                Q(sbom_artifact__isnull=False)
             ).values('scan_status').annotate(count=Count('id'))
             
             status_breakdown = {item['scan_status']: item['count'] for item in status_counts}
