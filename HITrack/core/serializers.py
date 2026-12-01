@@ -615,6 +615,19 @@ class ComponentVersionSerializer(serializers.ModelSerializer):
         ]
 
 
+class ImageComponentVersionSerializer(ComponentVersionSerializer):
+    """A component version as listed for one image.
+
+    Omits the images sharing the version (``used_count`` gives how many); the
+    view limits ``locations`` to the listed image.
+    """
+
+    images = None
+
+    class Meta(ComponentVersionSerializer.Meta):
+        fields = [field for field in ComponentVersionSerializer.Meta.fields if field != 'images']
+
+
 class ComponentSerializer(serializers.ModelSerializer):
     versions = ComponentVersionSerializer(many=True, read_only=True)
 

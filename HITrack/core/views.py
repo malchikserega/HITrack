@@ -7,7 +7,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from .models import Repository, RepositoryTag, Image, Component, ComponentVersion, Vulnerability, ContainerRegistry, ComponentVersionVulnerability, Release, RepositoryTagRelease, VulnerabilityDetails, ComponentLocation, ImageComponentVersionContext, RiskAcceptance, Cluster, ClusterImage
 from .serializers import (
     RepositorySerializer, RepositoryDetailSerializer, RepositoryTagSerializer, ImageSerializer, ImageListSerializer,
-    ComponentSerializer, ComponentVersionSerializer, VulnerabilitySerializer, VulnerabilityShortSerializer, ComponentListSerializer,
+    ComponentSerializer, ComponentVersionSerializer, ImageComponentVersionSerializer, VulnerabilitySerializer, VulnerabilityShortSerializer, ComponentListSerializer,
     ComponentDetailOptimizedSerializer, ComponentVersionOptimizedSerializer, ComponentVersionDetailOptimizedSerializer, ComponentVersionUltraOptimizedSerializer,
     RepositoryListSerializer, RepositoryTagListSerializer, ComponentVersionListSerializer,
     HasACRRegistryResponseSerializer, ListACRRegistriesResponseSerializer,
@@ -2646,6 +2646,15 @@ class ImageViewSet(BaseViewSet):
     pagination_class = CustomPageNumberPagination
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
 
+    def get_object(self):
+        # DRF's get_object() applies the list filters before the lookup, so a
+        # detail route's own ?search= (e.g. components/?search=openssl) was
+        # matched against the image's name and answered 404.
+        lookup_url_kwarg = self.lookup_url_kwarg or self.lookup_field
+        image = get_object_or_404(self.get_queryset(), **{self.lookup_field: self.kwargs[lookup_url_kwarg]})
+        self.check_object_permissions(self.request, image)
+        return image
+
     def get_serializer_class(self):
         if self.action == 'list' and self.request and self.request.query_params.get('dropdown') == '1':
             return ImageDropdownSerializer
@@ -3132,10 +3141,14 @@ class ImageViewSet(BaseViewSet):
         Paginated list of component versions for a given image, with search and ordering support.
         """
         image = self.get_object()
-        # Get all component versions linked to this image, with their components
+        # Count sharing images in a subquery: Count('images') here would reuse
+        # the join that limits the rows to this image and always return 1.
+        sharing_images = ComponentVersion.images.through.objects.filter(
+            componentversion_id=OuterRef('pk'),
+        ).order_by().values('componentversion_id').annotate(total=Count('*')).values('total')
         component_versions = image.component_versions.select_related('component').annotate(
             vulnerabilities_count=Count('vulnerabilities', distinct=True),
-            images_count=Count('images', distinct=True),
+            images_count=Coalesce(Subquery(sharing_images, output_field=IntegerField()), Value(0)),
         ).all()
 
         # Search
@@ -3176,19 +3189,21 @@ class ImageViewSet(BaseViewSet):
         paginator = CustomPageNumberPagination()
         page = paginator.paginate_queryset(component_versions, request)
         items = list(page) if page is not None else list(component_versions[:paginator.page_size])
+        # Only this image's locations, and no list of every image sharing each
+        # version: a common package is shared by thousands of images, and
+        # loading them for a full page exhausted the API's memory.
         prefetch_related_objects(
             items,
-            'images',
             Prefetch(
                 'componentversionvulnerability_set',
                 queryset=ComponentVersionVulnerability.objects.select_related('vulnerability'),
             ),
             Prefetch(
                 'locations',
-                queryset=ComponentLocation.objects.select_related('image'),
+                queryset=ComponentLocation.objects.filter(image=image),
             ),
         )
-        serializer = ComponentVersionSerializer(items, many=True)
+        serializer = ImageComponentVersionSerializer(items, many=True)
         if page is not None:
             return paginator.get_paginated_response(serializer.data)
         return Response(serializer.data)
