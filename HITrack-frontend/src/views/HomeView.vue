@@ -338,6 +338,9 @@
             type="card"
             class="dashboard-skeleton-card dashboard-skeleton-card--chart"
           />
+          <v-alert v-else-if="dashboardData.analytics_status === 'preparing'" type="info" variant="tonal">
+            Preparing dashboard analytics. This section will update when the first snapshot is ready.
+          </v-alert>
           <v-card v-else class="chart-card" elevation="2">
             <v-card-title class="text-h6 font-weight-bold pa-4 pb-2 d-flex align-center flex-wrap ga-2">
               Weighted Risk Rankings
@@ -347,6 +350,7 @@
                 :title="dashboardData.analytics_generated_at"
               >
                 Updated {{ analyticsGeneratedAt }}
+                <template v-if="dashboardData.analytics_status === 'stale'">· Refresh scheduled</template>
               </span>
             </v-card-title>
             <v-card-text class="pa-4 pt-0">
@@ -424,7 +428,7 @@
             type="card"
             class="dashboard-skeleton-card dashboard-skeleton-card--chart"
           />
-          <v-card v-else class="chart-card" elevation="2">
+          <v-card v-else-if="dashboardData.fixability_analytics" class="chart-card" elevation="2">
             <v-card-title class="text-h6 font-weight-bold pa-4 pb-2">
               Fixability Analytics
             </v-card-title>
@@ -703,7 +707,7 @@ const dashboardBlockConfig: Record<DashboardBlockKey, { endpoint: string; keys: 
   },
   analytics: {
     endpoint: 'stats/dashboard-analytics/',
-    keys: ['risk_rankings', 'fixability_analytics', 'analytics_generated_at'],
+    keys: ['risk_rankings', 'fixability_analytics'],
   },
   rootCauses: {
     endpoint: 'stats/dashboard-root-causes/',
@@ -761,7 +765,7 @@ const analyticsGeneratedAt = computed(() => {
   const value = dashboardData.value?.analytics_generated_at
   if (!value) return ''
   const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
 })
 
 const hasDashboardKey = (key: string) => Object.prototype.hasOwnProperty.call(dashboardData.value, key)
@@ -774,6 +778,19 @@ const isBlockInitialLoading = (block: DashboardBlockKey) => (
   blockLoading.value[block] && !blockHasLoadedData(block)
 )
 
+let analyticsTimer: number | undefined
+let analyticsRetries = 0
+let dashboardMounted = true
+
+function scheduleAnalyticsRetry() {
+  window.clearTimeout(analyticsTimer)
+  if (!dashboardMounted || analyticsRetries >= 12) return
+  analyticsTimer = window.setTimeout(() => {
+    analyticsRetries += 1
+    void fetchDashboardBlock('analytics')
+  }, 10000)
+}
+
 const fetchDashboardBlock = async (block: DashboardBlockKey) => {
   blockLoading.value[block] = true
   blockErrors.value[block] = null
@@ -783,6 +800,11 @@ const fetchDashboardBlock = async (block: DashboardBlockKey) => {
     dashboardData.value = {
       ...dashboardData.value,
       ...response.data,
+    }
+    if (block === 'analytics') {
+      window.clearTimeout(analyticsTimer)
+      if (response.data.analytics_status === 'preparing') scheduleAnalyticsRetry()
+      else analyticsRetries = 0
     }
     return true
   } catch (error) {
@@ -807,6 +829,7 @@ const fetchDashboardData = async (notifyOnPartialFailure = false) => {
 
 const refreshData = async () => {
   if (loading.value) return
+  analyticsRetries = 0
   await fetchDashboardData(true)
 }
 
@@ -1017,6 +1040,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  dashboardMounted = false
+  window.clearTimeout(analyticsTimer)
   window.removeEventListener('keydown', handleKeydown)
 })
 </script>

@@ -103,6 +103,9 @@
         </v-card-title>
         <v-card-text>
           <v-progress-linear v-if="loadingContents" indeterminate class="mb-3" />
+          <v-alert v-if="progressRefreshFailed" type="warning" variant="tonal" class="mb-3">
+            Could not refresh scan progress. Retrying automatically.
+          </v-alert>
           <v-sheet v-if="clusterProgress.total" rounded="lg" border class="pa-4 mb-4">
             <div class="d-flex flex-wrap align-center ga-3 mb-3">
               <div>
@@ -110,6 +113,9 @@
                 <div class="text-body-2 text-medium-emphasis">
                   {{ clusterProgress.completed }} of {{ clusterProgress.total }} completed ·
                   {{ clusterProgress.remaining }} remaining
+                </div>
+                <div v-if="progressUpdatedAt" class="text-caption text-medium-emphasis">
+                  Last refreshed {{ $formatDate(progressUpdatedAt) }}
                 </div>
               </div>
               <v-spacer />
@@ -159,7 +165,8 @@
               {{ item.registry?.name || 'Public / no configured credentials' }}
             </template>
             <template #item.scan_status="{ item }">
-              <v-chip size="small" :color="statusColor(item.scan_status)" variant="tonal">{{ item.scan_status }}</v-chip>
+              <v-chip size="small" :color="statusColor(item.scan_status)" variant="tonal">{{ statusLabel(item.scan_status) }}</v-chip>
+              <div v-if="item.scan_error" class="text-caption text-error mt-1">{{ item.scan_error }}</div>
             </template>
             <template #item.digest="{ item }">
               <span class="d-block text-truncate digest-cell">{{ item.digest || '—' }}</span>
@@ -168,6 +175,8 @@
               <div class="text-right text-no-wrap">
                 <v-btn
                   icon="mdi-radar"
+                  :aria-label="item.scan_status === 'error' ? 'Retry scan' : 'Scan image'"
+                  :title="item.scan_status === 'error' ? 'Retry scan' : 'Scan image'"
                   size="small"
                   color="primary"
                   variant="text"
@@ -285,7 +294,7 @@ interface ClusterScanProgress {
 }
 interface Cluster { uuid: string; name: string; description: string; images_count: number; scan_progress: ClusterScanProgress; created_at: string; updated_at: string }
 interface Registry { uuid: string; name: string; provider: string }
-interface ClusterImage { uuid: string; name: string; source_reference: string; digest?: string; scan_status: string; registry?: Registry }
+interface ClusterImage { uuid: string; name: string; source_reference: string; digest?: string; scan_status: string; scan_error?: string; registry?: Registry }
 interface CheckedImage { reference: string; valid: boolean; error?: string; exists?: boolean; registry?: Registry; create?: boolean; scan?: boolean }
 
 const clusters = ref<Cluster[]>([])
@@ -329,6 +338,11 @@ const emptyProgress = (): ClusterScanProgress => ({
 })
 const clusterProgress = ref<ClusterScanProgress>(emptyProgress())
 const bulkScanning = ref(false)
+const progressUpdatedAt = ref<string | null>(null)
+const progressRefreshFailed = ref(false)
+let progressFailures = 0
+let pollGeneration = 0
+let contentsRequest = 0
 let clusterPollTimer: ReturnType<typeof setTimeout> | null = null
 const deleteDialog = ref(false)
 const deletingCluster = ref<Cluster | null>(null)
@@ -373,6 +387,10 @@ async function saveCluster() {
 }
 async function viewCluster(cluster: Cluster) {
   selectedCluster.value = cluster
+  stopClusterPolling()
+  progressUpdatedAt.value = null
+  progressRefreshFailed.value = false
+  progressFailures = 0
   clusterProgress.value = cluster.scan_progress || emptyProgress()
   clusterImagesPage.value = 1
   loadedClusterImagesPage.value = 0
@@ -381,23 +399,40 @@ async function viewCluster(cluster: Cluster) {
   await loadContents()
 }
 async function loadContents(showLoader = true) {
-  if (!selectedCluster.value) return
+  const clusterId = selectedCluster.value?.uuid
+  if (!clusterId) return
+  const request = ++contentsRequest
+  const page = clusterImagesPage.value
+  const pageSize = clusterImagesPerPage.value
   if (showLoader) loadingContents.value = true
+
   try {
-    const response = await api.get(`/clusters/${selectedCluster.value.uuid}/contents/`, {
-      params: { page: clusterImagesPage.value, page_size: clusterImagesPerPage.value },
+    const response = await api.get(`/clusters/${clusterId}/contents/`, {
+      params: { page, page_size: pageSize },
     })
+    if (request !== contentsRequest || !detailsDialog.value || selectedCluster.value?.uuid !== clusterId) return
     clusterImages.value = response.data.images
     clusterImagesTotal.value = response.data.count ?? response.data.images.length
-    loadedClusterImagesPage.value = clusterImagesPage.value
-    loadedClusterImagesPerPage.value = clusterImagesPerPage.value
-    clusterProgress.value = response.data.progress || emptyProgress()
-    selectedCluster.value = { ...selectedCluster.value, scan_progress: clusterProgress.value }
-    syncClusterPolling()
+    loadedClusterImagesPage.value = page
+    loadedClusterImagesPerPage.value = pageSize
+    setClusterProgress(response.data.progress || emptyProgress())
+  } catch {
+    if (request === contentsRequest && detailsDialog.value) notificationService.error('Failed to load cluster images')
   } finally {
-    if (showLoader) loadingContents.value = false
+    if (request === contentsRequest) loadingContents.value = false
+    syncClusterPolling()
   }
 }
+
+function setClusterProgress(progress: ClusterScanProgress) {
+  if (!selectedCluster.value) return
+  clusterProgress.value = progress
+  selectedCluster.value = { ...selectedCluster.value, scan_progress: progress }
+  progressUpdatedAt.value = new Date().toISOString()
+  progressFailures = 0
+  progressRefreshFailed.value = false
+}
+
 async function onClusterImageOptionsUpdate(options: { page: number; itemsPerPage: number }) {
   if (!detailsDialog.value) return
   clusterImagesPage.value = options.page
@@ -445,36 +480,40 @@ async function scanAllImages() {
 }
 
 function stopClusterPolling() {
-  if (clusterPollTimer) {
-    clearTimeout(clusterPollTimer)
-    clusterPollTimer = null
-  }
+  pollGeneration += 1
+  if (clusterPollTimer) clearTimeout(clusterPollTimer)
+  clusterPollTimer = null
 }
 
 function syncClusterPolling() {
-  if (!detailsDialog.value || !clusterProgress.value.active) {
+  const clusterId = selectedCluster.value?.uuid
+  if (!detailsDialog.value || !clusterId || !clusterProgress.value.active) {
     stopClusterPolling()
     return
   }
-  if (!clusterPollTimer) {
-    clusterPollTimer = setTimeout(async () => {
-      clusterPollTimer = null
-      if (!selectedCluster.value) return
-      try {
-        const response = await api.get(`/clusters/${selectedCluster.value.uuid}/scan-progress/`)
-        clusterProgress.value = response.data
-        selectedCluster.value = { ...selectedCluster.value, scan_progress: response.data }
-        if (!response.data.active) {
-          stopClusterPolling()
-          await Promise.all([loadContents(false), fetchClusters()])
-        }
-      } catch {
-        stopClusterPolling()
-        return
+  if (clusterPollTimer) return
+
+  const generation = pollGeneration
+  const delay = Math.min(2500 * 2 ** progressFailures, 30000)
+  clusterPollTimer = setTimeout(async () => {
+    try {
+      const response = await api.get(`/clusters/${clusterId}/scan-progress/`)
+      if (generation !== pollGeneration) return
+      setClusterProgress(response.data)
+      if (!response.data.active) {
+        await Promise.all([loadContents(false), fetchClusters()])
       }
-      syncClusterPolling()
-    }, 2500)
-  }
+    } catch {
+      if (generation !== pollGeneration) return
+      progressFailures = Math.min(progressFailures + 1, 4)
+      progressRefreshFailed.value = true
+    } finally {
+      if (generation === pollGeneration) {
+        clusterPollTimer = null
+        syncClusterPolling()
+      }
+    }
+  }, delay)
 }
 function confirmDelete(cluster: Cluster) { deletingCluster.value = cluster; deleteDialog.value = true }
 async function deleteCluster() {
@@ -524,6 +563,9 @@ async function attachImages() {
 }
 
 function formatDate(value: string) { return value ? new Date(value).toLocaleString() : '—' }
+function statusLabel(status: string) {
+  return ({ success: 'Successful', error: 'Failed', pending: 'Queued', in_process: 'Scanning', none: 'Not started' } as Record<string, string>)[status] || status
+}
 function statusColor(status: string) { return ({ success: 'success', error: 'error', pending: 'warning', in_process: 'info' } as Record<string, string>)[status] || 'default' }
 function progressColor(progress: ClusterScanProgress) {
   if (progress.active) return 'info'

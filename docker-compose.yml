@@ -45,6 +45,7 @@ services:
     environment:
       - DB_HOST=hitrack-db
     volumes:
+      - report_exports:/var/lib/hitrack/reports
       - ./storage:/storage
       - ./static_data:/code/static
     depends_on:
@@ -124,6 +125,7 @@ services:
       - ENRICHMENT_WORKERS=2
       - ENRICHMENT_MAX_TASKS_PER_CHILD=25
     volumes:
+      - report_exports:/var/lib/hitrack/reports
       - ./storage:/storage
       - ./static_data:/code/static
     depends_on:
@@ -192,6 +194,7 @@ services:
 
 volumes:
   postgres_data:
+  report_exports:
 
 networks:
   hitrack-network:

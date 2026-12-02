@@ -1,6 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
-import TagImagesView from '../views/TagImagesView.vue'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
@@ -110,7 +109,7 @@ const router = createRouter({
     {
       path: '/repository-tags/:uuid/images',
       name: 'tag-images',
-      component: TagImagesView,
+      component: () => import('../views/TagImagesView.vue'),
       props: true,
       meta: {
         requiresAuth: true,

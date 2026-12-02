@@ -1825,10 +1825,11 @@ class ClusterImageSerializer(serializers.ModelSerializer):
     digest = serializers.CharField(source='image.digest', read_only=True)
     scan_status = serializers.CharField(source='image.scan_status', read_only=True)
     registry = serializers.SerializerMethodField()
+    scan_error = serializers.SerializerMethodField()
 
     class Meta:
         model = ClusterImage
-        fields = ['uuid', 'name', 'source_reference', 'digest', 'scan_status', 'registry', 'added_at']
+        fields = ['uuid', 'name', 'source_reference', 'digest', 'scan_status', 'scan_error', 'registry', 'added_at']
 
     def get_registry(self, obj):
         registry = obj.image.container_registry
@@ -1836,6 +1837,13 @@ class ClusterImageSerializer(serializers.ModelSerializer):
             return None
         return {'uuid': str(registry.uuid), 'name': registry.name, 'provider': registry.provider}
 
+
+    def get_scan_error(self, obj):
+        if obj.image.scan_status != 'error':
+            return ''
+        from .services.scans import display_scan_error
+
+        return display_scan_error(getattr(obj, 'scan_error', ''))
 
 class TaskResultSerializer(serializers.ModelSerializer):
     """Serializer for Celery task results"""

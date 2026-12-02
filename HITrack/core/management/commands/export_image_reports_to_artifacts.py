@@ -9,7 +9,9 @@ one image and one column at a time. Every run is idempotent: reports whose
 artifact already exists are not written again, so an interrupted run can simply
 be restarted (``--start-after`` skips the images already done).
 """
+from gzip import BadGzipFile
 import json
+from zlib import error as CompressionError
 from datetime import timedelta
 
 from django.core.files.storage import default_storage
@@ -119,13 +121,17 @@ class Command(BaseCommand):
         field = pointer_field(kind)
         checksum = report_checksum(payload)
         artifact = ScanArtifact.objects.filter(image_id=image.pk, kind=kind, checksum=checksum).first()
-        if artifact is not None and default_storage.exists(artifact.storage_key):
+        stored_checksum = self._stored_checksum(artifact) if artifact is not None else None
+        if stored_checksum == checksum:
             outcome.append('existing')
         else:
             outcome.append('written')
             if dry_run:
                 artifact = None
             else:
+                if artifact is not None and default_storage.exists(artifact.storage_key):
+                    # The legacy database column is still the source of truth during export.
+                    default_storage.delete(artifact.storage_key)
                 artifact = store_report_artifact(image, kind, payload, touch=False)
                 current_id = getattr(image, f'{field}_id')
                 if current_id and current_id != artifact.pk:
@@ -176,13 +182,22 @@ class Command(BaseCommand):
                 self.stdout.write(f'  {index}/{len(image_ids)} images verified, {len(problems)} problems')
         self._finish_verify(checked, problems)
 
+    @staticmethod
+    def _stored_checksum(artifact):
+        try:
+            return artifact_content_checksum(artifact)
+        except (FileNotFoundError, EOFError, BadGzipFile, CompressionError):
+            return None
+
     def _check_artifact(self, image_id, kind, checksum):
         artifact = ScanArtifact.objects.filter(image_id=image_id, kind=kind, checksum=checksum).first()
         if artifact is None:
             return f'no artifact with checksum {checksum}'
         if not default_storage.exists(artifact.storage_key):
             return f'artifact file {artifact.storage_key} is missing'
-        stored = artifact_content_checksum(artifact)
+        stored = self._stored_checksum(artifact)
+        if stored is None:
+            return f'artifact file {artifact.storage_key} is unreadable'
         if stored != checksum:
             return f'artifact file {artifact.storage_key} has checksum {stored}, expected {checksum}'
         return None

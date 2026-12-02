@@ -191,3 +191,24 @@ class ContainerVariantTagSelectionTests(SimpleTestCase):
     def test_real_prerelease_labels_are_still_detected(self):
         tags = ['2.1-rc1', '2.1-beta2-alpine', '2.0.4-alpha.3', '2.0.3', '1.9-preview1', '1.9.8']
         self.assertEqual(_select_tags_for_scan(tags, **self.POLICY), ['2.0.3', '1.9.8'])
+
+
+class RepositoryTagDatabaseOrderingTests(TestCase):
+    def test_version_order_handles_numeric_parts_suffixes_and_stable_ties(self):
+        from core.models import RepositoryTag
+        from core.views import _apply_repository_tag_ordering
+
+        repository = Repository.objects.create(name='example', url='https://registry.example.test/example')
+        tags = ['1.2.10', '1.2.9', '1.2.9-rc2', '2026-11-3', 'latest', 'v4', '1.2.9']
+        RepositoryTag.objects.bulk_create([
+            RepositoryTag(repository=repository, tag=tag, image_path=str(index))
+            for index, tag in enumerate(tags)
+        ])
+        ordered = _apply_repository_tag_ordering(repository.tags.all(), '-tag')
+        self.assertEqual(list(ordered.values_list('tag', flat=True)), [
+            '2026-11-3', '1.2.10', '1.2.9-rc2', '1.2.9', '1.2.9', 'v4', 'latest',
+        ])
+        self.assertEqual(
+            list(_apply_repository_tag_ordering(repository.tags.all(), 'tag').values_list('pk', flat=True)),
+            list(reversed(list(ordered.values_list('pk', flat=True)))),
+        )

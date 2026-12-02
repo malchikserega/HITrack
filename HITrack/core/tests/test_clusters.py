@@ -6,7 +6,7 @@ from django.contrib.auth.models import Group
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from core.models import Cluster, ClusterImage, ContainerRegistry, Image
+from core.models import Cluster, ClusterImage, ContainerRegistry, Image, ScanRun
 from core.services.clusters import inspect_image_references
 from core.tasks import _select_image_registry
 
@@ -25,6 +25,22 @@ class ClusterApiTests(TestCase):
             password='secret',
         )
         self.cluster = Cluster.objects.create(name='test-cluster')
+
+    def test_cluster_contents_explains_failed_scans_without_credentials(self):
+        image = Image.objects.create(name='registry.example.test/team/app:1', scan_status='error')
+        ClusterImage.objects.create(cluster=self.cluster, image=image, source_reference=image.name)
+        ScanRun.objects.create(
+            image=image, status='failed', idempotency_key='failed-run',
+            error_message='Pull timed out for https://scanner:secret@registry.example.test/v2/?token=private',
+        )
+
+        response = self.client.get(f'/api/clusters/{self.cluster.uuid}/contents/')
+
+        self.assertEqual(response.status_code, 200)
+        error = response.data['images'][0]['scan_error']
+        self.assertIn('Pull timed out', error)
+        self.assertNotIn('secret', error)
+        self.assertNotIn('private', error)
 
     def test_check_images_reports_existing_missing_and_matching_registry(self):
         existing_ref = 'public-registry.example.test/public/router:1.0.0'

@@ -6,10 +6,12 @@ from .views import (
     ComponentViewSet, ComponentVersionViewSet, VulnerabilityViewSet,
     StatsViewSet, JobViewSet, HasACRRegistryView, ListACRRegistriesView,
     ListRegistriesView, RegistryDetailView,
-    RepositoryTagListForRepositoryView, ReportGeneratorView,
+    RepositoryTagListForRepositoryView,
     ComponentMatrixView, ReleaseViewSet, ClusterViewSet, VulnerabilityDetailsViewSet,
     TaskManagementViewSet, PeriodicTaskViewSet, TestTaskViewSet, TestViewSet
 )
+
+from .report_views import ReportGeneratorView, ReportJobView
 
 router = DefaultRouter()
 router.register(r'repositories', RepositoryViewSet, basename='repository')
@@ -37,5 +39,9 @@ urlpatterns = [
     path('registries/<uuid:uuid>/', RegistryDetailView.as_view(), name='registry-detail'),
     path('repositories/<uuid:repository_uuid>/tags-list/', RepositoryTagListForRepositoryView.as_view(), name='repository-tags-list'),
     path('reports/generate/', ReportGeneratorView.as_view(), name='generate-report'),
+    path('reports/coverage/', ReportGeneratorView.as_view(), {'mode': 'coverage'}, name='report-coverage'),
+    path('reports/jobs/', ReportGeneratorView.as_view(), {'mode': 'queue'}, name='queue-report'),
+    path('reports/jobs/<uuid:uuid>/', ReportJobView.as_view(), name='report-job'),
+    path('reports/jobs/<uuid:uuid>/download/', ReportJobView.as_view(), {'download': True}, name='download-report'),
     path('component-matrix/', ComponentMatrixView.as_view(), name='component-matrix'),
 ]
