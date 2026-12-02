@@ -13,7 +13,8 @@ from django.core.files.storage import default_storage
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
-from django.test import TestCase, override_settings
+from django.db.migrations.executor import MigrationExecutor
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from django_celery_beat.models import PeriodicTask
 
@@ -336,6 +337,10 @@ class ExportCommandTests(LegacyColumnsMixin, TempMediaMixin, TestCase):
         default_storage.save(grype_key, ContentFile(gzip.compress(b'{"matches":[]}')))
         with self.assertRaisesMessage(CommandError, '1 of 2 reports'):
             self._export('--verify')
+        self._export()  # repairs the mismatched file without changing the pointer
+        self.assertIn('All 2 reports have a verified artifact', self._export('--verify'))
+        image.refresh_from_db()
+        self.assertEqual(image.grype_artifact.storage_key, grype_key)
 
     def test_verify_catches_a_changed_db_report(self):
         image = Image.objects.create(name='registry.example.test/app:1')
@@ -612,3 +617,28 @@ class ScanPipelineEndToEndTests(TempMediaMixin, TestCase):
         self.assertEqual(ScanArtifact.objects.filter(image=image, kind='grype').count(), 1)
         self.assertEqual(ScanArtifact.objects.filter(image=image, kind='sbom').count(), 1)
         self.assertFalse(default_storage.exists(first_grype.storage_key))
+
+
+class ScanReportStorageUpgradeTests(TempMediaMixin, TransactionTestCase):
+    def test_upgrade_exports_legacy_rows_and_can_be_rerun(self):
+        before = ('core', '0037_schedule_root_cause_analytics_snapshot')
+        executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+
+        def upgrade_latest():
+            MigrationExecutor(connection).migrate(latest)
+
+        self.addCleanup(upgrade_latest)
+        executor.migrate([before])
+        historical_image = executor.loader.project_state([before]).apps.get_model('core', 'Image')
+        legacy = historical_image.objects.create(name='legacy-app', sbom_data=SBOM, grype_data=GRYPE)
+
+        call_command('upgrade_scan_report_storage', stdout=io.StringIO())
+        image = Image.objects.get(pk=legacy.pk)
+        self.assertEqual(load_image_report(image, 'sbom'), SBOM)
+        self.assertEqual(load_image_report(image, 'grype'), GRYPE)
+        self.assertEqual(drop_migration.unexported_report_counts(connection), {})
+
+        call_command('upgrade_scan_report_storage', stdout=io.StringIO())
+        image.refresh_from_db()
+        self.assertEqual(ScanArtifact.objects.filter(image=image).count(), 2)

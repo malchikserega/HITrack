@@ -303,3 +303,19 @@ def store_raw_artifact(image, kind, payload, *, scan_run=None, scanner_version='
     from core.services.scan_artifacts import store_report_artifact
 
     return store_report_artifact(image, kind, payload, scan_run=scan_run, scanner_version=scanner_version)
+
+
+def display_scan_error(message):
+    """Remove common credential formats from scanner errors before displaying them."""
+    import re
+
+    if not message:
+        return 'No failure reason was recorded. Retry the scan or check Task Management.'
+    message = re.sub(r'(?i)(https?://)[^/@\s]+@', r'\1[redacted]@', message)
+    message = re.sub(r'(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;]+', r'\1[redacted]', message)
+    message = re.sub(
+        r'(?i)((?:password|token|secret|api[_-]?key)\b[\x27\x22]?(?:\s*[:=]\s*|\s+))(?:\x27[^\x27]*\x27|\x22[^\x22]*\x22|[^\s&,;]+)',
+        r'\1[redacted]',
+        message,
+    )
+    return ' '.join(message.split())[:500]

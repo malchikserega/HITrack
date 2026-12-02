@@ -34,12 +34,15 @@ class DashboardAnalyticsCacheTests(TestCase):
         self.assertTrue(stored['risk_rankings']['images'])
         self.assertIn('breakdown', stored['fixability_analytics'])
 
-    def test_missing_copy_is_computed_and_stored(self):
-        self.assertIsNone(cache.get(dashboard_analytics.CACHE_KEY))
+    @patch.object(refresh_dashboard_analytics_task, 'apply_async')
+    def test_cold_requests_queue_once_without_computing(self, enqueue):
+        with patch.object(dashboard_analytics, 'build_dashboard_analytics_payload',
+                          side_effect=AssertionError('must not compute on request')):
+            for _ in range(2):
+                payload = dashboard_analytics.get_dashboard_analytics()
+                self.assertEqual(payload['analytics_status'], 'preparing')
 
-        payload = dashboard_analytics.get_dashboard_analytics()
-
-        self.assertEqual(cache.get(dashboard_analytics.CACHE_KEY), payload)
+        enqueue.assert_called_once_with(expires=60, retry=False)
 
     def test_endpoint_serves_the_stored_copy(self):
         stored = dashboard_analytics.refresh_dashboard_analytics()
@@ -52,12 +55,23 @@ class DashboardAnalyticsCacheTests(TestCase):
         self.assertEqual(response.json()['analytics_generated_at'], stored['analytics_generated_at'])
         self.assertEqual(response.json()['risk_rankings']['images'][0]['uuid'], stored['risk_rankings']['images'][0]['uuid'])
 
-    def test_unavailable_cache_falls_back_to_computing(self):
-        with patch.object(dashboard_analytics.cache, 'get', side_effect=ConnectionError('down')), \
-                patch.object(dashboard_analytics.cache, 'set', side_effect=ConnectionError('down')):
+    @patch.object(refresh_dashboard_analytics_task, 'apply_async')
+    def test_evicted_cache_serves_the_last_snapshot(self, enqueue):
+        stored = dashboard_analytics.refresh_dashboard_analytics()
+        cache.delete(dashboard_analytics.CACHE_KEY)
+        with self.assertNumQueries(1):
             payload = dashboard_analytics.get_dashboard_analytics()
 
-        self.assertTrue(payload['risk_rankings']['images'])
+        self.assertEqual(payload['analytics_generated_at'], stored['analytics_generated_at'])
+        self.assertEqual(payload['analytics_status'], 'ready')
+        enqueue.assert_not_called()
+
+    def test_cache_outage_still_serves_the_last_successful_snapshot(self):
+        stored = dashboard_analytics.refresh_dashboard_analytics()
+        with patch.object(dashboard_analytics.cache, 'get', side_effect=ConnectionError('down')):
+            payload = dashboard_analytics.get_dashboard_analytics()
+
+        self.assertEqual(payload['analytics_generated_at'], stored['analytics_generated_at'])
 
 
 class DashboardAnalyticsScheduleTests(TestCase):

@@ -6786,12 +6786,28 @@ def prune_scan_artifacts(keep: int | None = None):
         "Prune Scan Artifacts: %s artifacts deleted across %s images",
         summary['artifacts_deleted'], summary['images_checked'],
     )
+    from .models import VulnerabilityReportJob
+
+    expired_reports, _ = VulnerabilityReportJob.objects.filter(
+        created_at__lt=timezone.now() - timedelta(days=1),
+    ).delete()
     return {
         'status': 'success',
         'task_name': 'Prune Scan Artifacts',
         **summary,
+        'expired_reports': expired_reports,
         'timestamp': timezone.now().isoformat(),
     }
+
+
+@celery_app.task(
+    name="Generate Vulnerability Report", acks_late=True, reject_on_worker_lost=True,
+    time_limit=900, soft_time_limit=840,
+)
+def generate_vulnerability_report(job_id):
+    from .services.vulnerability_reports import build_report_job
+
+    build_report_job(job_id)
 
 
 @celery_app.task(name="Refresh Dashboard Analytics", time_limit=900, soft_time_limit=840)
@@ -6801,6 +6817,8 @@ def refresh_dashboard_analytics_task():
 
     started = time.time()
     payload = refresh_dashboard_analytics()
+    if payload is None:
+        return {'status': 'skipped', 'reason': 'A refresh is already running'}
     return {
         'status': 'success',
         'task_name': 'Refresh Dashboard Analytics',

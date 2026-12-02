@@ -45,8 +45,9 @@ api.interceptors.request.use(
 api.interceptors.response.use(
   (response: AxiosResponse) => response,
   async (error: AxiosError<ApiError>) => {
-    const originalRequest = error.config as CustomAxiosRequestConfig
+    if (axios.isCancel(error) || !error.config) return Promise.reject(error)
 
+    const originalRequest = error.config as CustomAxiosRequestConfig
     const isAuthRequest = originalRequest.url?.includes('auth/')
     if (error.response?.status === 401 && !originalRequest._retry && !isAuthRequest) {
       originalRequest._retry = true

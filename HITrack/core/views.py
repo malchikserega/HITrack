@@ -4,7 +4,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.generics import ListAPIView, GenericAPIView
 from django_filters.rest_framework import DjangoFilterBackend
-from .models import Repository, RepositoryTag, Image, Component, ComponentVersion, Vulnerability, ContainerRegistry, ComponentVersionVulnerability, Release, RepositoryTagRelease, VulnerabilityDetails, ComponentLocation, ImageComponentVersionContext, RiskAcceptance, Cluster, ClusterImage
+from .models import Repository, RepositoryTag, Image, Component, ComponentVersion, Vulnerability, ContainerRegistry, ComponentVersionVulnerability, Release, RepositoryTagRelease, VulnerabilityDetails, ComponentLocation, ImageComponentVersionContext, RiskAcceptance, Cluster, ClusterImage, ScanRun
 from .serializers import (
     RepositorySerializer, RepositoryDetailSerializer, RepositoryTagSerializer, ImageSerializer, ImageListSerializer,
     ComponentSerializer, ComponentVersionSerializer, ImageComponentVersionSerializer, VulnerabilitySerializer, VulnerabilityShortSerializer, ComponentListSerializer,
@@ -33,15 +33,13 @@ from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import cache_page
 from datetime import timedelta, datetime
-from io import BytesIO
 from collections import defaultdict
 from rest_framework.views import APIView
-from django.http import HttpResponse
-from openpyxl import Workbook
 from django.shortcuts import get_object_or_404, render
 import re
 import logging
 from django.conf import settings
+from .tag_ordering import tag_version_order
 from .utils.status import resolve_repository_tag_processing_status
 from .utils.threat_intel import get_dashboard_weekly_threat_intel
 from .utils.image_vulnerability_summary import build_grype_vulnerability_summary
@@ -1741,34 +1739,16 @@ def _apply_image_list_ordering(queryset, ordering, default='-updated_at'):
     return queryset.order_by(*requested)
 
 
-def _repository_tag_version_key(tag_value):
-    parts = []
-    remaining = tag_value or ''
-    while remaining:
-        match = re.match(r'^(\d+)', remaining)
-        if not match:
-            break
-        parts.append(int(match.group(1)))
-        remaining = remaining[len(match.group(1)):]
-        while remaining and not remaining[0].isdigit():
-            remaining = remaining[1:]
-    while len(parts) < 4:
-        parts.append(0)
-    return (*parts[:4], (tag_value or '').lower())
-
-
 def _apply_repository_tag_ordering(queryset, ordering, default='-updated_at'):
     fields = [field.strip() for field in (ordering or default).split(',') if field.strip()]
     if not fields:
         fields = [default]
 
     if len(fields) == 1 and fields[0].lstrip('-') == 'tag':
-        tags = list(queryset)
-        tags.sort(
-            key=lambda tag: _repository_tag_version_key(tag.tag),
-            reverse=fields[0].startswith('-')
-        )
-        return tags
+        numeric, tag = tag_version_order()
+        if fields[0].startswith('-'):
+            return queryset.order_by(numeric.desc(), tag.desc(), '-uuid')
+        return queryset.order_by(numeric, tag, 'uuid')
 
     requested = []
     for field in fields:
@@ -2363,10 +2343,9 @@ class RepositoryViewSet(BaseViewSet):
         Optimized to fetch summary data only for the 30 tags shown in the chart.
         """
         repository = self.get_object()
-        sorted_tags = sorted(
-            list(repository.tags.only(*REPOSITORY_TAG_LIST_ONLY_FIELDS)),
-            key=lambda tag: _repository_tag_version_key(tag.tag)
-        )[-30:]
+        tags = repository.tags.only(*REPOSITORY_TAG_LIST_ONLY_FIELDS)
+        newest = list(_apply_repository_tag_ordering(tags, '-tag')[:30])
+        sorted_tags = list(reversed(newest))
         _attach_repository_tag_summary_data(sorted_tags)
         
         serializer = RepositoryTagListSerializer(sorted_tags, many=True)
@@ -3635,6 +3614,14 @@ class ClusterViewSet(BaseViewSet):
         links = (
             cluster.image_links
             .select_related('image', 'image__container_registry')
+            .annotate(scan_error=Case(
+                When(image__scan_status='error', then=Subquery(
+                    ScanRun.objects.filter(image_id=OuterRef('image_id'), status='failed')
+                    .order_by(F('finished_at').desc(nulls_last=True), '-created_at').values('error_message')[:1],
+                )),
+                default=Value(''),
+                output_field=TextField(),
+            ))
             .only(
                 'uuid', 'cluster_id', 'source_reference', 'added_at',
                 'image__uuid', 'image__name', 'image__digest', 'image__scan_status',
@@ -5347,143 +5334,6 @@ class RepositoryTagListForRepositoryView(ListAPIView):
         if page is not None:
             return self.get_paginated_response(serializer.data)
         return Response(serializer.data)
-
-class ReportGeneratorView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request):
-        """
-        Generate a vulnerability report for selected images, a release, or a cluster.
-        Returns an Excel file with vulnerability data.
-        
-        Request body:
-        - For images: {"image_uuids": ["uuid1", "uuid2", ...]}
-        - For release: {"release_uuid": "uuid"}
-        - For cluster: {"cluster_uuid": "uuid"}
-        """
-        image_uuids = request.data.get('image_uuids', [])
-        release_uuid = request.data.get('release_uuid')
-        cluster_uuid = request.data.get('cluster_uuid')
-        selected_sources = sum(bool(value) for value in (image_uuids, release_uuid, cluster_uuid))
-
-        if selected_sources == 0:
-            return Response(
-                {'error': 'No images, release, or cluster selected'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        if selected_sources > 1:
-            return Response(
-                {'error': 'Select exactly one report source: images, release, or cluster'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        report_scope = 'images'
-        report_name = ''
-        # If release_uuid is provided, get all images from that release
-        if release_uuid:
-            try:
-                release = Release.objects.get(uuid=release_uuid)
-                report_scope = 'release'
-                report_name = release.name
-                # Get all images from repository tags in this release
-                images = Image.objects.filter(
-                    repository_tags__releases__release=release
-                ).distinct()
-            except Release.DoesNotExist:
-                return Response(
-                    {'error': 'Release not found'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
-        elif cluster_uuid:
-            try:
-                cluster = Cluster.objects.get(uuid=cluster_uuid)
-                report_scope = 'cluster'
-                report_name = cluster.name
-                images = Image.objects.filter(clusters=cluster).distinct()
-            except Cluster.DoesNotExist:
-                return Response(
-                    {'error': 'Cluster not found'},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-        else:
-            # Use provided image UUIDs
-            images = Image.objects.filter(uuid__in=image_uuids)
-
-        try:
-            # Create Excel file in memory
-            output = BytesIO()
-            wb = Workbook()
-            ws = wb.active
-            ws.title = 'Vulnerability Report'
-            ws.append([
-                'Image Name', 'Component Name', 'Component Type', 'Component Version',
-                'Vulnerability ID', 'Vulnerability Severity', 'Fixed In'
-            ])
-
-            image_list = list(images)
-            findings_by_image_id = defaultdict(list)
-            findings_rows = ComponentVersionVulnerability.objects.filter(
-                component_version__images__in=image_list
-            ).values(
-                # Image uses UUID as its primary key, so ``__id`` is not a
-                # valid relation lookup and makes every non-empty report fail.
-                'component_version__images__uuid',
-                'component_version__component__name',
-                'component_version__component__type',
-                'component_version__version',
-                'vulnerability__vulnerability_id',
-                'vulnerability__severity',
-                'fix',
-            )
-            for row in findings_rows:
-                findings_by_image_id[row['component_version__images__uuid']].append(row)
-
-            for image in image_list:
-                rows = findings_by_image_id.get(image.pk)
-                if rows:
-                    for row in rows:
-                        ws.append([
-                            image.name,
-                            row['component_version__component__name'],
-                            row['component_version__component__type'],
-                            row['component_version__version'],
-                            row['vulnerability__vulnerability_id'],
-                            row['vulnerability__severity'],
-                            row['fix'] or 'No fix metadata'
-                        ])
-                else:
-                    ws.append([
-                        image.name, '', '', '', '', '', ''
-                    ])
-
-            wb.save(output)
-            output.seek(0)
-
-            from datetime import datetime
-            timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            
-            # Generate appropriate filename based on report type
-            safe_report_name = re.sub(r'[^A-Za-z0-9_.-]+', '_', report_name).strip('_')
-            if report_scope == 'release':
-                filename = f"release_{safe_report_name}_vulnerability_report_{timestamp}.xlsx"
-            elif report_scope == 'cluster':
-                filename = f"cluster_{safe_report_name}_vulnerability_report_{timestamp}.xlsx"
-            else:
-                filename = f"vulnerability_report_{timestamp}.xlsx"
-
-            response = HttpResponse(
-                output.getvalue(),
-                content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-            )
-            response['Content-Disposition'] = f'attachment; filename="{filename}"'
-            response['Access-Control-Expose-Headers'] = 'Content-Disposition'
-            return response
-
-        except Exception as e:
-            return Response(
-                {'error': str(e)},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
 
 class ComponentMatrixView(APIView):
     permission_classes = [IsAuthenticated]

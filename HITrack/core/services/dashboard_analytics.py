@@ -1,53 +1,79 @@
-"""Precomputed dashboard analytics (risk rankings and fixability).
-
-Both aggregate over every vulnerable component of every scanned image, which
-takes tens of seconds on a few thousand images: too slow to compute while a
-browser waits behind a proxy timeout. A periodic task stores the payload in
-the cache, and the dashboard reads the stored copy. When no copy is stored
-(first start, cache flushed or evicted, cache unavailable) the payload is
-computed on the request, as before.
-"""
+"""Serve the last successful analytics snapshot while a worker refreshes it."""
 
 import logging
+from datetime import timedelta
 
 from django.core.cache import cache
+from django.db import connection, transaction
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+from core.models import DashboardAnalyticsSnapshot
 
 logger = logging.getLogger(__name__)
-
-CACHE_KEY = 'hitrack:dashboard:analytics:v1'
-# Refreshed every five minutes; a copy older than this is never served.
-MAX_AGE_SECONDS = 30 * 60
+CACHE_KEY = 'hitrack:dashboard:analytics:v2'
+REQUEST_KEY = 'hitrack:dashboard:analytics:refresh-requested'
+FRESH_FOR = timedelta(minutes=5)
 
 
 def build_dashboard_analytics_payload():
     from ..utils.analytics import build_dashboard_fixability_analytics, build_dashboard_risk_rankings
 
-    generated_at = timezone.now()
     return {
         'risk_rankings': build_dashboard_risk_rankings(limit=5),
         'fixability_analytics': build_dashboard_fixability_analytics(),
-        'analytics_generated_at': generated_at.isoformat(),
+        'analytics_generated_at': timezone.now().isoformat(),
     }
 
 
 def refresh_dashboard_analytics():
-    """Compute the payload and store it for the dashboard."""
-    payload = build_dashboard_analytics_payload()
+    """Run only on a worker. The last successful snapshot survives Redis eviction."""
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_xact_lock(hashtextextended('hitrack:dashboard:analytics', 0))")
+            if not cursor.fetchone()[0]:
+                return None
+        payload = build_dashboard_analytics_payload()
+        DashboardAnalyticsSnapshot.objects.update_or_create(pk=1, defaults={'payload': payload})
+
     try:
-        cache.set(CACHE_KEY, payload, MAX_AGE_SECONDS)
-    except Exception as exc:
-        logger.warning("Could not store dashboard analytics: %s", exc)
+        cache.set(CACHE_KEY, payload, timeout=300)
+    except Exception:
+        logger.warning('Could not cache dashboard analytics', exc_info=True)
     return payload
 
 
+def _request_refresh():
+    from ..tasks import refresh_dashboard_analytics_task
+
+    try:
+        if cache.add(REQUEST_KEY, True, timeout=60):
+            refresh_dashboard_analytics_task.apply_async(expires=60, retry=False)
+    except Exception:
+        logger.warning('Could not request dashboard analytics refresh', exc_info=True)
+
+
 def get_dashboard_analytics():
-    """The stored payload, or a freshly computed one when none is stored."""
     try:
         payload = cache.get(CACHE_KEY)
-    except Exception as exc:
-        logger.warning("Could not read stored dashboard analytics: %s", exc)
+    except Exception:
+        logger.warning('Could not read cached dashboard analytics', exc_info=True)
         payload = None
-    if payload is not None:
-        return payload
-    return refresh_dashboard_analytics()
+    cache_miss = payload is None
+    if cache_miss:
+        payload = DashboardAnalyticsSnapshot.objects.filter(pk=1).values_list('payload', flat=True).first()
+    if not payload:
+        _request_refresh()
+        return {'analytics_status': 'preparing', 'analytics_generated_at': None}
+
+    generated_at = parse_datetime(payload['analytics_generated_at'])
+    age = timezone.now() - generated_at
+    stale = age >= FRESH_FOR
+    if stale:
+        _request_refresh()
+    elif cache_miss:
+        try:
+            cache.add(CACHE_KEY, payload, timeout=max(1, int((FRESH_FOR - age).total_seconds())))
+        except Exception:
+            logger.warning('Could not repopulate the dashboard analytics cache', exc_info=True)
+    return {**payload, 'analytics_status': 'stale' if stale else 'ready'}

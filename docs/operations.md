@@ -86,13 +86,11 @@ SBOM and Grype reports are stored as gzip files under `/storage/media/scan-artif
 ```bash
 docker compose stop hitrack-api worker-light worker-scan worker-enrichment beat
 docker compose build
-docker compose run --rm --no-deps --entrypoint python hitrack-api manage.py migrate core 0038
-docker compose run --rm --no-deps --entrypoint python hitrack-api manage.py export_image_reports_to_artifacts
-docker compose run --rm --no-deps --entrypoint python hitrack-api manage.py export_image_reports_to_artifacts --verify
+docker compose run --rm --no-deps --entrypoint python hitrack-api manage.py upgrade_scan_report_storage
 docker compose up -d
 ```
 
-The export prints its progress with the last image UUID; resume an interrupted run with `--start-after <uuid>`. `--dry-run` and `--limit N` are available for a trial run. `--verify` checks that every report still in `core_image` has an artifact with the same checksum.
+The upgrade command applies the artifact schema, exports legacy reports, verifies each file against the database checksum, then applies the remaining migrations. Rerun the same command after an interruption. Already exported reports are reused. For a trial, run `export_image_reports_to_artifacts --dry-run` after applying migration `0038`.
 
 Dropping the columns does not return their space to the operating system. To reclaim it, run `VACUUM FULL core_image;` in PostgreSQL with the API, workers and Beat stopped; it locks the table exclusively while it rewrites it.
 
@@ -238,3 +236,10 @@ npm install
 npm run type-check
 npm run build
 ```
+
+
+### Dashboard snapshots and report exports
+
+The dashboard retains the last successful analytics snapshot in PostgreSQL. Redis caches the snapshot for five minutes. The enrichment worker refreshes it and the dashboard shows its generation time. While the first snapshot is being prepared, the remaining dashboard sections are available.
+
+Excel reports generated through the app run on the enrichment worker. In Compose, the API and enrichment worker share a private `report_exports` volume. For other deployments, set `VULNERABILITY_REPORT_ROOT` to a shared writable directory outside the public media root. Downloads are restricted to the account that requested them. The daily artifact pruning task removes export jobs and files older than one day.

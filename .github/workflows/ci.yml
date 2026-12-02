@@ -64,6 +64,41 @@ jobs:
           path: HITrack/coverage.xml
           if-no-files-found: error
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: HITrack-frontend/package-lock.json
+      - name: Install report browser test dependencies
+        working-directory: HITrack-frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run the report browser test
+        env:
+          DB_HOST: 127.0.0.1
+          REPORT_TEST_PASSWORD: browser-test-only-password
+          MEDIA_ROOT: ${{ runner.temp }}/hitrack-browser-media
+          VULNERABILITY_REPORT_ROOT: ${{ runner.temp }}/hitrack-browser-reports
+        run: |
+          python manage.py migrate --noinput
+          python manage.py shell --no-imports < ../HITrack-frontend/e2e/seed.py
+          celery -A hitrack_celery worker -Q enrichment --pool=solo --loglevel=WARNING > "$RUNNER_TEMP/hitrack-browser-worker.log" 2>&1 &
+          worker_pid=$!
+          python manage.py runserver 127.0.0.1:8000 --noreload > "$RUNNER_TEMP/hitrack-browser-api.log" 2>&1 &
+          api_pid=$!
+          trap 'kill "$worker_pid" "$api_pid" 2>/dev/null || true' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 --fail --silent http://127.0.0.1:8000/api/health/
+          npm --prefix ../HITrack-frontend run test:e2e
+      - name: Upload browser failure diagnostics
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: report-browser-diagnostics
+          path: |
+            HITrack-frontend/test-results
+            ${{ runner.temp }}/hitrack-browser-*.log
+
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15

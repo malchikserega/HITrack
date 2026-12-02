@@ -2,6 +2,8 @@ from django.db import models
 from django.conf import settings
 import uuid
 
+from .tag_ordering import tag_version_order
+
 class ContainerRegistry(models.Model):
     PROVIDER_CHOICES = [
         ('acr', 'Azure Container Registry'),
@@ -98,6 +100,9 @@ class RepositoryTag(models.Model):
         unique_together = [['repository', 'tag', 'image_path']]
         indexes = [
             models.Index(fields=['processing_status']),
+            models.Index(
+                'repository', *tag_version_order(), 'uuid', name='core_repotag_version_idx',
+            ),
         ]
 
     def __str__(self):
@@ -244,6 +249,20 @@ class ScanRun(models.Model):
             models.Index(fields=['image', 'status', '-created_at'], name='core_scanrun_image_status_idx'),
             models.Index(fields=['status', 'lease_expires_at'], name='core_scanrun_status_lease_idx'),
         ]
+
+
+class VulnerabilityReportJob(models.Model):
+    uuid = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    selection = models.JSONField()
+    status = models.CharField(max_length=16, default='pending')
+    filename = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class DashboardAnalyticsSnapshot(models.Model):
+    payload = models.JSONField(default=dict)
 
 
 class ScanArtifact(models.Model):

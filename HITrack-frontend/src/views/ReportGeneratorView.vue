@@ -1,561 +1,312 @@
 <template>
-  <div class="report-generator">
-    <v-container fluid class="pa-0">
-      <v-row justify="center">
-        <v-col cols="12" md="11" lg="10" xl="9">
-          <h1 class="text-h4 mb-4 font-weight-black">Report Generator</h1>
-          
-          <!-- Release Selection Card -->
-          <v-card class="mb-4 wide-card">
-            <v-card-title class="text-h6 pa-4">
-              <v-icon class="mr-2" color="primary">mdi-tag</v-icon>
-              Generate Report by Release
-            </v-card-title>
-            <v-card-text class="pa-4">
-              <div class="d-flex align-center gap-8">
-                <v-select
-                  v-model="selectedRelease"
-                  :items="releases"
-                  item-title="name"
-                  item-value="uuid"
-                  label="Select Release"
-                  placeholder="Choose a release to generate report for all its images"
-                  variant="outlined"
-                  clearable
-                  :loading="loadingReleases"
-                  @update:model-value="onReleaseChange"
-                  style="max-width: 350px;"
-                />
-                <v-btn
-                  color="primary"
-                  :loading="generatingReleaseReport"
-                  :disabled="!selectedRelease"
-                  @click="generateReleaseReport"
-                  icon="mdi-file-excel"
-                  size="large"
-                  title="Generate Release Report"
-                  class="ml-2"
-                />
-              </div>
-            </v-card-text>
-          </v-card>
+  <v-container class="report-generator">
+    <h1 class="text-h4 mb-4 font-weight-black">Report Generator</h1>
+    <v-card class="mb-4">
+      <v-card-text>
+        <v-radio-group v-model="scope" label="Report source" inline hide-details class="mb-4">
+          <v-radio label="Images" value="images" />
+          <v-radio label="Release" value="release" />
+          <v-radio label="Cluster" value="cluster" />
+        </v-radio-group>
 
-          <!-- Cluster Selection Card -->
-          <v-card class="mb-4 wide-card">
-            <v-card-title class="text-h6 pa-4">
-              <v-icon class="mr-2" color="primary">mdi-server-network</v-icon>
-              Generate Report by Cluster
-            </v-card-title>
-            <v-card-text class="pa-4">
-              <div class="d-flex align-center gap-8">
-                <v-select
-                  v-model="selectedCluster"
-                  :items="clusters"
-                  item-title="name"
-                  item-value="uuid"
-                  label="Select Cluster"
-                  placeholder="Choose a cluster to report on all deployed images"
-                  variant="outlined"
-                  clearable
-                  :loading="loadingClusters"
-                  @update:model-value="onClusterChange"
-                  style="max-width: 350px;"
-                />
-                <v-btn
-                  color="primary"
-                  :loading="generatingClusterReport"
-                  :disabled="!selectedCluster"
-                  @click="generateClusterReport"
-                  icon="mdi-file-excel"
-                  size="large"
-                  title="Generate Cluster Report"
-                  class="ml-2"
-                />
-              </div>
-            </v-card-text>
-          </v-card>
-          
-          <v-card class="mb-4 d-flex flex-column wide-card">
-            <v-card-text>
-              <v-text-field
-                v-model="search"
-                label="Search images"
-                prepend-inner-icon="mdi-magnify"
-                variant="outlined"
-                clearable
-                class="mb-4"
-                @click:clear="search = ''"
-              ></v-text-field>
+        <v-select
+          v-if="scope === 'release'"
+          v-model="selectedRelease"
+          :items="releases"
+          :loading="loadingReleases"
+          item-title="name"
+          item-value="uuid"
+          label="Select release"
+          variant="outlined"
+          clearable
+        />
+        <v-select
+          v-else-if="scope === 'cluster'"
+          v-model="selectedCluster"
+          :items="clusters"
+          :loading="loadingClusters"
+          item-title="name"
+          item-value="uuid"
+          label="Select cluster"
+          variant="outlined"
+          clearable
+        />
+        <template v-else>
+          <v-text-field
+            v-model="search"
+            label="Search images"
+            prepend-inner-icon="mdi-magnify"
+            variant="outlined"
+            clearable
+          />
+          <v-data-table-server
+            v-model="selectedImages"
+            v-model:page="page"
+            v-model:items-per-page="itemsPerPage"
+            v-model:sort-by="sortBy"
+            :headers="headers"
+            :items="images"
+            :items-length="totalItems"
+            :items-per-page-options="[10, 20, 50, 100]"
+            :loading="loadingImages"
+            item-value="uuid"
+            show-select
+            select-strategy="page"
+            hover
+          >
+            <template #item.name="{ item }">
+              <router-link :to="{ name: 'image-detail', params: { uuid: item.uuid } }">{{ item.name }}</router-link>
+            </template>
+            <template #item.scan_status="{ item }">
+              {{ scanLabels[item.scan_status] || item.scan_status }}
+            </template>
+            <template #item.updated_at="{ item }">{{ $formatDate(item.updated_at) }}</template>
+          </v-data-table-server>
+        </template>
+      </v-card-text>
+    </v-card>
 
-              <div class="table-scroll">
-                <v-data-table
-                  v-model="selectedImages"
-                  :headers="headers"
-                  :items="images"
-                  :loading="loading"
-                  :items-per-page="itemsPerPage"
-                  :page="page"
-                  show-select
-                  item-value="uuid"
-                  hide-default-footer
-                  class="elevation-1"
-                  hover
-                  density="comfortable"
-                  @click:row="onRowClick"
-                >
-                  <template v-slot:item.findings="{ item }">
-                    <v-chip
-                      size="small"
-                      :color="item.findings > 0 ? 'error' : 'success'"
-                      variant="tonal"
-                    >
-                      {{ item.findings }}
-                    </v-chip>
-                  </template>
-                  <template v-slot:item.components_count="{ item }">
-                    <v-chip
-                      size="small"
-                      color="primary"
-                      variant="tonal"
-                    >
-                      {{ item.components_count }}
-                    </v-chip>
-                  </template>
-                  <template v-slot:item.updated_at="{ item }">
-                    {{ $formatDate(item.updated_at) }}
-                  </template>
-                  <template v-slot:item.digest="{ item }">
-                    <v-tooltip location="top">
-                      <template #activator="{ props }">
-                        <span v-bind="props" class="digest-shortcut">
-                          {{ formatDigest(item.digest) }}
-                        </span>
-                        <v-icon
-                          size="small"
-                          class="ml-1 copy-icon"
-                          @click.stop="copyDigest(item.digest)"
-                          title="Copy digest"
-                        >mdi-content-copy</v-icon>
-                      </template>
-                      <span>{{ item.digest }}</span>
-                    </v-tooltip>
-                  </template>
-                </v-data-table>
-              </div>
-
-              <div class="d-flex align-center justify-end mt-2 gap-4">
-                <v-select
-                  :items="[10, 20, 50, 100]"
-                  v-model="itemsPerPage"
-                  label="Items per page"
-                  style="max-width: 150px"
-                  hide-details
-                  density="compact"
-                  variant="outlined"
-                  @update:model-value="onItemsPerPageChange"
-                />
-                <v-pagination
-                  v-model="page"
-                  :length="pageCount"
-                  @update:model-value="fetchImages"
-                  :total-visible="7"
-                  density="comfortable"
-                />
-              </div>
-            </v-card-text>
-          </v-card>
-
-          <v-card class="wide-card">
-            <v-card-text>
-              <div class="d-flex align-center justify-space-between mb-4">
-                <div class="text-h6">Selected Images: {{ selectedImages.length }}</div>
-                <v-btn
-                  color="primary"
-                  :disabled="selectedImages.length === 0"
-                  :loading="generating"
-                  @click="generateReport"
-                >
-                  Generate Report
-                </v-btn>
-              </div>
-            </v-card-text>
-          </v-card>
-        </v-col>
-      </v-row>
-    </v-container>
-  </div>
+    <v-card>
+      <v-card-text>
+        <div v-if="scope === 'images'" class="mb-2">{{ selectedImages.length }} images selected</div>
+        <div v-if="loadingCoverage" role="status" class="mb-3">Checking scan coverage…</div>
+        <v-alert v-else-if="coverageError" type="warning" variant="tonal" class="mb-3">
+          Scan coverage could not be loaded.
+          <v-btn variant="text" @click="checkCoverage(selection)">Retry</v-btn>
+        </v-alert>
+        <template v-else-if="coverage">
+          <div class="text-subtitle-1 font-weight-medium">Scan coverage</div>
+          <div class="d-flex flex-wrap ga-2 mb-4" aria-label="Scan coverage">
+            <v-chip variant="outlined">{{ coverage.total }} total</v-chip>
+            <v-chip color="success" variant="tonal">{{ coverage.clean }} clean</v-chip>
+            <v-chip variant="tonal">{{ coverage.with_findings }} with findings</v-chip>
+            <v-chip color="error" variant="tonal">{{ coverage.failed }} failed</v-chip>
+            <v-chip variant="tonal">{{ coverage.unscanned }} unscanned</v-chip>
+            <v-chip v-if="coverage.pending" variant="tonal">{{ coverage.pending }} queued or scanning</v-chip>
+            <v-chip v-if="coverage.unknown" variant="tonal">{{ coverage.unknown }} unknown</v-chip>
+          </div>
+        </template>
+        <v-btn
+          color="primary"
+          :disabled="!selection || loadingCoverage || !coverage?.total"
+          :loading="generating"
+          @click="generateReport"
+        >
+          Generate report
+        </v-btn>
+        <v-btn v-if="readyReport" class="ml-2" variant="tonal" @click="downloadReport">
+          Download Excel report
+        </v-btn>
+        <p v-if="generating" role="status" class="mt-2">Preparing the workbook…</p>
+      </v-card-text>
+    </v-card>
+  </v-container>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, computed, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { DataTableSortItem } from 'vuetify'
 import api from '../plugins/axios'
 import { notificationService } from '../plugins/notifications'
 import type { Image, PaginatedResponse } from '../types/interfaces'
-import type { DataTableSortItem } from 'vuetify'
 
+type Scope = 'images' | 'release' | 'cluster'
+type Selection = { image_uuids: string[] } | { release_uuid: string } | { cluster_uuid: string }
+type NamedItem = { uuid: string; name: string }
+type ReportJob = { uuid: string; status: string; filename: string }
+type Coverage = { total: number; clean: number; with_findings: number; failed: number; unscanned: number; pending: number; unknown: number }
+
+const scope = ref<Scope>('images')
 const images = ref<Image[]>([])
-const selectedImages = ref<Image[]>([])
-const loading = ref(false)
-const generating = ref(false)
-const search = ref('')
+const selectedImages = ref<string[]>([])
+const selectedRelease = ref<string | null>(null)
+const selectedCluster = ref<string | null>(null)
+const releases = ref<NamedItem[]>([])
+const clusters = ref<NamedItem[]>([])
+const loadingImages = ref(false)
+const loadingReleases = ref(false)
+const loadingClusters = ref(false)
+const search = ref<string | null>('')
+const query = ref('')
 const page = ref(1)
 const itemsPerPage = ref(10)
 const totalItems = ref(0)
 const sortBy = ref<DataTableSortItem[]>([{ key: 'updated_at', order: 'desc' }])
+const coverage = ref<Coverage | null>(null)
+const loadingCoverage = ref(false)
+const coverageError = ref(false)
+const generating = ref(false)
+const readyReport = ref<{ uuid: string; filename: string } | null>(null)
 
-// Release selection variables
-const releases = ref<any[]>([])
-const selectedRelease = ref<string | null>(null)
-const loadingReleases = ref(false)
-const generatingReleaseReport = ref(false)
-
-// Cluster selection variables
-const clusters = ref<Array<{ uuid: string; name: string }>>([])
-const selectedCluster = ref<string | null>(null)
-const loadingClusters = ref(false)
-const generatingClusterReport = ref(false)
-
-const headers: any[] = [
-  { title: 'Name', key: 'name', sortable: true },
-  { title: 'Digest', key: 'digest', sortable: true },
-  { title: 'Findings', key: 'findings', sortable: true },
-  { title: 'Components', key: 'components_count', sortable: true },
-  { title: 'Updated', key: 'updated_at', sortable: true }
+const headers = [
+  { title: 'Name', key: 'name' },
+  { title: 'Scan status', key: 'scan_status', sortable: false },
+  { title: 'Findings', key: 'findings' },
+  { title: 'Components', key: 'components_count' },
+  { title: 'Updated', key: 'updated_at' },
 ]
+const scanLabels: Record<string, string> = {
+  success: 'Successful', error: 'Failed', pending: 'Queued', in_process: 'Scanning', none: 'Unscanned',
+}
 
-const pageCount = computed(() => Math.ceil(totalItems.value / itemsPerPage.value) || 1)
+const selection = computed<Selection | null>(() => {
+  if (scope.value === 'release') return selectedRelease.value ? { release_uuid: selectedRelease.value } : null
+  if (scope.value === 'cluster') return selectedCluster.value ? { cluster_uuid: selectedCluster.value } : null
+  return selectedImages.value.length ? { image_uuids: [...selectedImages.value] } : null
+})
 
-const fetchReleases = async () => {
-  loadingReleases.value = true
+let coverageRequest: AbortController | undefined
+let imageRequest: AbortController | undefined
+const reportRequest = new AbortController()
+
+async function checkCoverage(source: Selection | null) {
+  coverageRequest?.abort()
+  coverage.value = null
+  coverageError.value = false
+  loadingCoverage.value = !!source
+  if (!source) return
+
+  const controller = new AbortController()
+  coverageRequest = controller
   try {
-    // This view only needs a UUID and label. ``with_stats`` aggregates every
-    // release through tags, images and CVEs, which can block the whole page on
-    // larger installations and returns a paginated shape unsuitable for v-select.
-    const response = await api.get('/releases/names/')
-    releases.value = response.data
-  } catch (error) {
-    notificationService.error('Failed to load releases')
+    const response = await api.post<Coverage>('reports/coverage/', source, { signal: controller.signal })
+    if (!controller.signal.aborted) coverage.value = response.data
+  } catch {
+    if (!controller.signal.aborted) coverageError.value = true
   } finally {
-    loadingReleases.value = false
+    if (!controller.signal.aborted) loadingCoverage.value = false
   }
 }
+watch(selection, checkCoverage)
 
-const onReleaseChange = (releaseUuid: string | null) => {
-  selectedRelease.value = releaseUuid
-  selectedCluster.value = null
-  selectedImages.value = []
-}
+watch(search, (value, _, onCleanup) => {
+  const timer = window.setTimeout(() => {
+    page.value = 1
+    query.value = value?.trim() || ''
+  }, 250)
+  onCleanup(() => window.clearTimeout(timer))
+})
 
-const fetchClusters = async () => {
-  loadingClusters.value = true
+watch([page, itemsPerPage, sortBy, query], async () => {
+  imageRequest?.abort()
+  const controller = new AbortController()
+  imageRequest = controller
+  loadingImages.value = true
   try {
-    const response = await api.get('/clusters/names/')
-    clusters.value = response.data
-  } catch (error) {
-    notificationService.error('Failed to load clusters')
-  } finally {
-    loadingClusters.value = false
-  }
-}
-
-const onClusterChange = (clusterUuid: string | null) => {
-  selectedCluster.value = clusterUuid
-  selectedRelease.value = null
-  selectedImages.value = []
-}
-
-const getReportErrorMessage = async (error: any, fallback: string) => {
-  const payload = error?.response?.data
-  if (payload instanceof Blob) {
-    try {
-      const parsed = JSON.parse(await payload.text())
-      return parsed.error || parsed.detail || fallback
-    } catch {
-      return fallback
-    }
-  }
-  return payload?.error || payload?.detail || fallback
-}
-
-const generateReleaseReport = async () => {
-  if (!selectedRelease.value) return
-
-  generatingReleaseReport.value = true
-  try {
-    const response = await api.post('reports/generate/', {
-      release_uuid: selectedRelease.value
-    }, {
-      responseType: 'blob'
+    const response = await api.get<PaginatedResponse<Image>>('images/', {
+      signal: controller.signal,
+      params: {
+        page: page.value,
+        page_size: itemsPerPage.value,
+        search: query.value || undefined,
+        ordering: sortBy.value.map(({ key, order }) => `${order === 'desc' ? '-' : ''}${key}`).join(',') || '-updated_at',
+      },
     })
-
-    // Get filename from Content-Disposition header
-    const contentDisposition = response.headers['content-disposition']
-    let filename = 'release_vulnerability_report.xlsx'
-    if (contentDisposition) {
-      const filenameMatch = contentDisposition.match(/filename="(.+)"/)
-      if (filenameMatch) {
-        filename = filenameMatch[1]
-      }
-    }
-
-    // Create a download link for the file
-    const url = window.URL.createObjectURL(new Blob([response.data]))
-    const link = document.createElement('a')
-    link.href = url
-    link.setAttribute('download', filename)
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.URL.revokeObjectURL(url)
-
-    notificationService.success('Release report generated successfully')
-  } catch (error: any) {
-    notificationService.error(await getReportErrorMessage(error, 'Failed to generate release report'))
+    if (controller.signal.aborted) return
+    images.value = response.data.results
+    totalItems.value = response.data.count
+  } catch {
+    if (!controller.signal.aborted) notificationService.error('Failed to load images')
   } finally {
-    generatingReleaseReport.value = false
+    if (!controller.signal.aborted) loadingImages.value = false
   }
-}
+}, { immediate: true })
 
-const generateClusterReport = async () => {
-  if (!selectedCluster.value) return
-
-  generatingClusterReport.value = true
-  try {
-    const response = await api.post('reports/generate/', {
-      cluster_uuid: selectedCluster.value,
-    }, {
-      responseType: 'blob',
-    })
-
-    const contentDisposition = response.headers['content-disposition']
-    let filename = 'cluster_vulnerability_report.xlsx'
-    if (contentDisposition) {
-      const filenameMatch = contentDisposition.match(/filename="(.+)"/)
-      if (filenameMatch) filename = filenameMatch[1]
-    }
-
-    const url = window.URL.createObjectURL(new Blob([response.data]))
-    const link = document.createElement('a')
-    link.href = url
-    link.setAttribute('download', filename)
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.URL.revokeObjectURL(url)
-
-    notificationService.success('Cluster report generated successfully')
-  } catch (error: any) {
-    notificationService.error(await getReportErrorMessage(error, 'Failed to generate cluster report'))
-  } finally {
-    generatingClusterReport.value = false
-  }
-}
-
-const fetchImages = async () => {
+async function loadReportSource(source: 'releases' | 'clusters') {
+  const [items, loading] = source === 'releases' ? [releases, loadingReleases] : [clusters, loadingClusters]
   loading.value = true
   try {
-    const params: any = {
-      page: Number(page.value),
-      page_size: Number(itemsPerPage.value),
-    }
-    if (search.value) params.search = search.value
-    if (sortBy.value && sortBy.value.length > 0) {
-      params.ordering = sortBy.value.map(s => s.order === 'desc' ? `-${s.key}` : s.key).join(',')
-    }
-    const response = await api.get<PaginatedResponse<Image>>('images/', { params })
-    images.value = response.data.results
-    totalItems.value = Number(response.data.count)
-  } catch (error) {
-    notificationService.error('Failed to fetch images')
+    const response = await api.get<NamedItem[]>(`${source}/names/`, { signal: reportRequest.signal })
+    items.value = response.data
+  } catch {
+    if (!reportRequest.signal.aborted) notificationService.error(`Failed to load ${source}`)
   } finally {
     loading.value = false
   }
 }
+onMounted(() => {
+  void loadReportSource('releases')
+  void loadReportSource('clusters')
+  void restoreLatestReport()
+})
 
-const onItemsPerPageChange = (val: number) => {
-  itemsPerPage.value = val
-  page.value = 1
-  fetchImages()
+async function restoreLatestReport() {
+  let resumed = false
+  try {
+    const { data: job } = await api.get<ReportJob | null>('reports/jobs/', { signal: reportRequest.signal })
+    if (!job || generating.value) return
+    if (job.status === 'ready') readyReport.value = job
+    else if (job.status === 'pending') {
+      resumed = true
+      generating.value = true
+      await waitForReport(job.uuid)
+    }
+  } catch {
+    if (resumed && !reportRequest.signal.aborted) reportError()
+  } finally {
+    if (resumed) generating.value = false
+  }
 }
 
-const generateReport = async () => {
-  if (selectedImages.value.length === 0) return
+async function waitForReport(uuid: string) {
+  const deadline = Date.now() + 16 * 60 * 1000
+  let delay = 2000
+  while (Date.now() < deadline) {
+    reportRequest.signal.throwIfAborted()
+    const { data: report } = await api.get<ReportJob>(`reports/jobs/${uuid}/`, { signal: reportRequest.signal })
+    if (report.status === 'ready') {
+      readyReport.value = { uuid, filename: report.filename }
+      return
+    }
+    if (report.status === 'failed') throw new Error('Report failed')
+    await new Promise(resolve => window.setTimeout(resolve, delay))
+    delay = Math.min(delay * 2, 8000)
+  }
+  throw new Error('Report timed out')
+}
 
+function reportError() {
+  notificationService.error('Could not prepare the report. Try again or check Task Management.')
+}
+
+async function generateReport() {
+  const source = selection.value
+  if (!source || generating.value) return
+  readyReport.value = null
   generating.value = true
   try {
-    const response = await api.post('reports/generate/', {
-      image_uuids: selectedImages.value
-    }, {
-      responseType: 'blob'
-    })
-
-    // Get filename from Content-Disposition header
-    const contentDisposition = response.headers['content-disposition']
-    let filename = 'vulnerability_report.xlsx'
-    if (contentDisposition) {
-      const filenameMatch = contentDisposition.match(/filename="(.+)"/)
-      if (filenameMatch) {
-        filename = filenameMatch[1]
-      }
-    }
-
-    // Create a download link for the file
-    const url = window.URL.createObjectURL(new Blob([response.data]))
-    const link = document.createElement('a')
-    link.href = url
-    link.setAttribute('download', filename)
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.URL.revokeObjectURL(url)
-
-    notificationService.success('Report generated successfully')
-  } catch (error: any) {
-    notificationService.error(await getReportErrorMessage(error, 'Failed to generate report'))
+    const { data: job } = await api.post<ReportJob>('reports/jobs/', source, { signal: reportRequest.signal })
+    await waitForReport(job.uuid)
+  } catch {
+    if (!reportRequest.signal.aborted) reportError()
   } finally {
     generating.value = false
   }
 }
 
-const formatDigest = (digest: string) => {
-  if (!digest) return ''
-  if (digest.length <= 20) return digest
-  return digest.slice(0, 10) + '...' + digest.slice(-6)
-}
-
-const copyDigest = (digest: string) => {
-  if (!digest) return
-  navigator.clipboard.writeText(digest)
-    .then(() => notificationService.success('Digest copied!'))
-    .catch(() => notificationService.error('Failed to copy digest'))
-}
-
-// Debounce helper
-function debounce(fn: Function, delay: number) {
-  let timeout: ReturnType<typeof setTimeout> | null = null
-  return (...args: any[]) => {
-    if (timeout) clearTimeout(timeout)
-    timeout = setTimeout(() => fn(...args), delay)
+async function downloadReport() {
+  const report = readyReport.value
+  if (!report) return
+  try {
+    const { data } = await api.get<Blob>(`reports/jobs/${report.uuid}/download/`, {
+      responseType: 'blob', signal: reportRequest.signal,
+    })
+    const url = URL.createObjectURL(data)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = report.filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch {
+    if (!reportRequest.signal.aborted) notificationService.error('Could not download the report. Try generating it again.')
   }
 }
 
-const debouncedFetchImages = debounce(fetchImages, 300)
-
-watch([search, sortBy], () => {
-  page.value = 1
-  debouncedFetchImages()
-})
-
-const onRowClick = (event: MouseEvent, { item }: { item: any }) => {
-  selectedRelease.value = null
-  selectedCluster.value = null
-  const idx = selectedImages.value.indexOf(item.uuid)
-  if (idx === -1) {
-    selectedImages.value.push(item.uuid)
-  } else {
-    selectedImages.value.splice(idx, 1)
-  }
-}
-
-onMounted(() => {
-  fetchImages()
-  fetchReleases()
-  fetchClusters()
+onUnmounted(() => {
+  coverageRequest?.abort()
+  imageRequest?.abort()
+  reportRequest.abort()
 })
 </script>
-
-<style scoped>
-.report-generator {
-  padding: 20px;
-  background: #ffffff;
-  min-height: 100vh;
-}
-
-
-.wide-card {
-  width: 100%;
-  max-width: 100%;
-  min-width: 900px;
-  box-sizing: border-box;
-}
-
-.table-scroll {
-  width: 100%;
-  overflow-x: auto;
-}
-
-:deep(.v-table) {
-  background: transparent;
-}
-
-:deep(.v-table .v-table__wrapper > table) {
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  border-radius: 8px;
-  min-width: 900px;
-}
-
-:deep(.v-table .v-table__wrapper > table > thead > tr > th) {
-  font-weight: 700 !important;
-  font-size: 0.875rem;
-  color: rgba(0, 0, 0, 0.87);
-  background-color: #f8f9fa;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  padding: 12px 16px;
-  border-bottom: 2px solid #e0e0e0;
-  transition: all 0.3s ease;
-}
-
-:deep(.v-table .v-table__wrapper > table > thead > tr > th:hover) {
-  background-color: #e3f2fd;
-  color: rgba(0, 0, 0, 0.87);
-}
-
-:deep(.v-table .v-table__wrapper > table > tbody > tr > td) {
-  padding: 12px 16px;
-  border-bottom: 1px solid #e0e0e0;
-}
-
-:deep(.v-table .v-table__wrapper > table > tbody > tr:hover) {
-  background-color: #f5f5f5;
-}
-
-@media (max-width: 1200px) {
-  .wide-card {
-    min-width: 0;
-  }
-  :deep(.v-table .v-table__wrapper > table) {
-    min-width: 700px;
-  }
-}
-
-@media (max-width: 900px) {
-  .wide-card {
-    min-width: 0;
-  }
-  :deep(.v-table .v-table__wrapper > table) {
-    min-width: 500px;
-  }
-}
-
-.digest-shortcut {
-  font-family: monospace;
-  cursor: pointer;
-  user-select: all;
-  color: rgba(60, 60, 60, 0.55);
-}
-.copy-icon {
-  cursor: pointer;
-  vertical-align: middle;
-}
-
-.v-theme--matrix :deep(.v-table .v-table__wrapper > table > thead > tr > th) {
-  background: #011 !important;
-  color: #39FF14 !important;
-  border: 1px solid #39FF14 !important;
-}
-
-:deep(.v-input__details) {
-  display: none !important;
-}
-</style>

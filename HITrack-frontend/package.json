@@ -10,12 +10,13 @@
     "preview": "vite preview",
     "build-only": "vite build",
     "type-check": "vue-tsc --noEmit -p tsconfig.app.json --composite false --skipLibCheck",
-    "test": "vitest run",
+    "test": "vitest run src",
+    "test:e2e": "playwright test",
     "lint": "eslint . --fix",
     "format": "prettier --write src/"
   },
   "dependencies": {
-    "@mdi/font": "^7.4.47",
+    "@mdi/js": "^7.4.47",
     "ag-grid-community": "^36.1.0",
     "ag-grid-vue3": "^36.1.0",
     "axios": "^1.20.0",
@@ -29,6 +30,7 @@
     "vuetify": "^3.13.3"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tsconfig/node22": "^22.0.6",
     "@types/node": "^26.5.0",
     "@vitejs/plugin-vue": "^6.0.8",
@@ -37,6 +39,7 @@
     "@vue/tsconfig": "^0.9.1",
     "eslint": "^10.10.0",
     "eslint-plugin-vue": "^10.11.0",
+    "fflate": "^0.8.3",
     "npm-run-all2": "^9.0.3",
     "prettier": "^3.9.6",
     "typescript": "^5.9.3",
